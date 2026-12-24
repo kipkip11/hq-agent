@@ -166,12 +166,17 @@ impl BrowserManager {
 
         let mut cmd = Command::new(&bin);
         cmd.arg(format!("--remote-debugging-port={port}"))
+            .arg("--remote-allow-origins=*")
             .arg(format!("--user-data-dir={}", profile_dir.display()))
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
             .arg("--disable-blink-features=AutomationControlled")
             .arg("--disable-gpu")
             .arg("--window-size=1280,860");
+        #[cfg(target_os = "linux")]
+        {
+            cmd.arg("--no-sandbox").arg("--disable-dev-shm-usage");
+        }
         if !headed {
             cmd.arg("--headless=new");
         }
@@ -191,7 +196,7 @@ impl BrowserManager {
         *guard = Some(child);
         drop(guard);
 
-        for _ in 0..25 {
+        for _ in 0..40 {
             sleep(Duration::from_millis(250)).await;
             if self.is_cdp_alive(http, &base_url).await {
                 return Ok(base_url);
@@ -572,12 +577,7 @@ impl BrowserManager {
         if default_port >= 1024 {
             self.cdp_port.store(default_port as u64, Ordering::SeqCst);
         }
-        let abs = fs::canonicalize(html_path).unwrap_or_else(|_| html_path.to_path_buf());
-        let file_url = if cfg!(windows) {
-            format!("file:///{}", abs.display().to_string().replace('\\', "/"))
-        } else {
-            format!("file://{}", abs.display())
-        };
+        let file_url = path_to_file_url(html_path);
 
         let base_url = self
             .ensure_browser(http, custom_cdp_url, false, "pdf_renderer")
@@ -644,12 +644,7 @@ impl BrowserManager {
         if default_port >= 1024 {
             self.cdp_port.store(default_port as u64, Ordering::SeqCst);
         }
-        let abs = fs::canonicalize(html_path).unwrap_or_else(|_| html_path.to_path_buf());
-        let file_url = if cfg!(windows) {
-            format!("file:///{}", abs.display().to_string().replace('\\', "/"))
-        } else {
-            format!("file://{}", abs.display())
-        };
+        let file_url = path_to_file_url(html_path);
 
         let base_url = self
             .ensure_browser(http, custom_cdp_url, false, "design_renderer")
@@ -792,6 +787,27 @@ impl BrowserManager {
             let _ = ch.kill().await;
         }
         Ok((png_bytes.len(), pdf_size))
+    }
+}
+
+fn path_to_file_url(path: &std::path::Path) -> String {
+    let abs = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = abs.display().to_string();
+    let cleaned = if cfg!(windows) {
+        let stripped = raw
+            .strip_prefix(r"\\?\UNC\")
+            .map(|r| format!(r"\\{r}"))
+            .or_else(|| raw.strip_prefix(r"\\?\").map(String::from))
+            .unwrap_or(raw);
+        stripped.replace('\\', "/")
+    } else {
+        raw
+    };
+    let encoded = cleaned.replace('%', "%25").replace(' ', "%20").replace('#', "%23");
+    if cfg!(windows) {
+        format!("file:///{}", encoded.trim_start_matches('/'))
+    } else {
+        format!("file://{encoded}")
     }
 }
 
