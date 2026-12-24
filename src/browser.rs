@@ -554,9 +554,75 @@ impl BrowserManager {
                 ))
             }
             _ => Err(format!(
-                "Unsupported browser_control action '{action}'. Use: open, navigate, snapshot_dom, click, type, extract_text, eval_js, screenshot, tabs, close."
+                "Unsupported browser_control action '{action}'. Use: open, navigate, snapshot_dom, click, type, extract_text, eval_js, screenshot, tabs, list_profiles, close."
             )),
         }
+    }
+
+    /// Render a local HTML file to a print-ready A4 PDF via native Chrome CDP `Page.printToPDF`.
+    /// Zero LaTeX/WeasyPrint bloat, 100% Unicode Vietnamese & CSS/Chart fidelity across macOS/Windows/Linux.
+    pub async fn print_html_to_pdf(
+        &self,
+        http: &reqwest::Client,
+        custom_cdp_url: &str,
+        default_port: u16,
+        html_path: &std::path::Path,
+        out_pdf: &std::path::Path,
+    ) -> Result<usize, String> {
+        if default_port >= 1024 {
+            self.cdp_port.store(default_port as u64, Ordering::SeqCst);
+        }
+        let abs = fs::canonicalize(html_path).unwrap_or_else(|_| html_path.to_path_buf());
+        let file_url = if cfg!(windows) {
+            format!("file:///{}", abs.display().to_string().replace('\\', "/"))
+        } else {
+            format!("file://{}", abs.display())
+        };
+
+        let base_url = self
+            .ensure_browser(http, custom_cdp_url, false, "pdf_renderer")
+            .await?;
+        let (ws_url, _, _) = self.active_page_ws(http, &base_url).await?;
+        let _ = self.cdp_call(&ws_url, "Page.enable", json!({})).await;
+        let _ = self
+            .cdp_call(&ws_url, "Page.navigate", json!({ "url": file_url }))
+            .await?;
+        sleep(Duration::from_millis(750)).await;
+
+        let pdf_res = self
+            .cdp_call(
+                &ws_url,
+                "Page.printToPDF",
+                json!({
+                    "printBackground": true,
+                    "preferCSSPageSize": true,
+                    "paperWidth": 8.27,
+                    "paperHeight": 11.69,
+                    "marginTop": 0.45,
+                    "marginBottom": 0.45,
+                    "marginLeft": 0.45,
+                    "marginRight": 0.45,
+                    "displayHeaderFooter": false
+                }),
+            )
+            .await?;
+        let b64 = pdf_res
+            .get("data")
+            .and_then(|v| v.as_str())
+            .ok_or("CDP Page.printToPDF returned no PDF data")?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| format!("Decode PDF base64 failed: {e}"))?;
+        if let Some(parent) = out_pdf.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(out_pdf, &bytes).map_err(|e| format!("Save PDF failed: {e}"))?;
+        // Close temporary headless PDF browser cleanly so zero background Chrome lingers
+        let mut guard = self.child.lock().await;
+        if let Some(mut ch) = guard.take() {
+            let _ = ch.kill().await;
+        }
+        Ok(bytes.len())
     }
 }
 

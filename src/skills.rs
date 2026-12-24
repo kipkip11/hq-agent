@@ -22,6 +22,73 @@ pub fn hq_skills_dir() -> PathBuf {
     state_dir().join("hq_skills")
 }
 
+/// Seed 3 built-in Master Workflow Skills (Deep Project Audit, Executive Report Studio, Deep Research STORM)
+/// into `~/.agent-command/hq_skills/` if not already present (never overwrites user edits).
+pub fn ensure_builtin_master_skills() {
+    let builtins: &[(&str, &str)] = &[
+        (
+            "deep-project-audit",
+            "---\n\
+name: deep-project-audit\n\
+description: Quy trình phân tích toàn diện mọi dự án (Codebase, Mobile, Web, Backend, Data/Docs) lấy cảm hứng từ Repomix + Aider RepoMap + Tokei.\n\
+---\n\
+# Deep Project Audit Workflow\n\n\
+Khi người dùng yêu cầu phân tích một dự án bất kỳ:\n\
+1. **Lập kế hoạch (`task_planner`)**: Tạo kế hoạch 4–5 bước rõ ràng.\n\
+2. **Tổng quan & Bản đồ kiến trúc (`project_analyzer`)**: Chạy `overview` (tech stack, LOC, cây thư mục), `repomap` (symbol index), `dependencies` (gói phụ thuộc + quét lộ secret), và `git_insights` (hotspots + lịch sử).\n\
+3. **Đọc tài liệu & dữ liệu đính kèm (`document_reader`, `data_analyzer`)**: Nếu dự án có PDF/DOCX/XLSX/CSV/PPTX, đọc và phân tích số liệu thực tế.\n\
+4. **Đánh giá đa góc nhìn (dùng `delegate_task` nếu dự án lớn)**:\n\
+   - Kiến trúc & khả năng mở rộng\n\
+   - Bảo mật & nợ kỹ thuật\n\
+   - Hiệu năng & độ ổn định\n\
+   - Đề xuất lộ trình cải tiến có thứ tự ưu tiên (P0/P1/P2)\n\
+5. **Xuất báo cáo chuyên nghiệp (`report_generator`)**: Nếu người dùng cần file nộp/trình bày, xuất báo cáo HTML / PDF / DOCX / XLSX kèm biểu đồ & KPI.\n",
+        ),
+        (
+            "executive-report-studio",
+            "---\n\
+name: executive-report-studio\n\
+description: Quy trình viết báo cáo điều hành chuyên nghiệp đa định dạng (HTML, PDF A4, Word DOCX, Excel XLSX, PowerPoint PPTX, Biểu đồ Chart) lấy cảm hứng từ DeerFlow & GPT-Researcher.\n\
+---\n\
+# Executive Report Studio Workflow\n\n\
+Khi người dùng yêu cầu viết báo cáo:\n\
+1. **Thu thập bằng chứng thực tế**: Không bịa số liệu; luôn trích xuất số liệu thật bằng `project_analyzer`, `document_reader`, `data_analyzer`, `web_search` / `web_fetch`.\n\
+2. **Cấu trúc chuẩn điều hành**:\n\
+   - Tóm tắt điều hành (Executive Summary + 3–5 KPI nổi bật)\n\
+   - Bối cảnh & Phương pháp phân tích\n\
+   - Phát hiện chi tiết (có bảng số liệu, sơ đồ Mermaid hoặc biểu đồ PNG tạo bằng `report_generator(format='chart')`)\n\
+   - Phân tích rủi ro & Cơ hội\n\
+   - Khuyến nghị hành động theo lộ trình (Ngắn hạn / Trung hạn / Dài hạn)\n\
+   - Nguồn trích dẫn & Phụ lục\n\
+3. **Xuất đúng định dạng người dùng cần**: Gọi `report_generator` với `format='pdf'` (hoặc `html`, `docx`, `xlsx`, `pptx`) và trả đường dẫn tệp rõ ràng.\n",
+        ),
+        (
+            "deep-research-storm",
+            "---\n\
+name: deep-research-storm\n\
+description: Quy trình nghiên cứu sâu đa nguồn & đối chiếu chéo lấy cảm hứng từ Stanford STORM & GPT-Researcher.\n\
+---\n\
+# Deep Research STORM Workflow\n\n\
+Khi người dùng yêu cầu nghiên cứu một chủ đề, công nghệ hoặc thị trường:\n\
+1. **Phân rã câu hỏi (`task_planner`)**: Chia chủ đề thành 3–5 góc nhìn độc lập (Kỹ thuật, Chi phí/Kinh doanh, Rủi ro, Đối thủ/Giải pháp thay thế).\n\
+2. **Thu thập đa nguồn**: Kết hợp `web_search`, `web_fetch`, `browser_control` (cho trang động) và `document_reader` (nếu có tài liệu nội bộ).\n\
+3. **Kiểm chứng chéo**: So sánh ít nhất 2 nguồn độc lập cho các con số quan trọng; ghi rõ ngày cập nhật và URL nguồn.\n\
+4. **Tổng hợp & Xuất báo cáo**: Trình bày rõ ràng, bảng so sánh phương án, khuyến nghị tối ưu, và xuất PDF/DOCX/HTML bằng `report_generator` nếu người dùng yêu cầu.\n",
+        ),
+    ];
+
+    let root = hq_skills_dir();
+    let _ = fs::create_dir_all(&root);
+    for (slug, content) in builtins {
+        let dir = root.join(slug);
+        let file = dir.join("SKILL.md");
+        if !file.is_file() {
+            let _ = fs::create_dir_all(&dir);
+            let _ = fs::write(&file, content);
+        }
+    }
+}
+
 pub fn soul_path() -> PathBuf {
     state_dir().join("hq_soul.md")
 }

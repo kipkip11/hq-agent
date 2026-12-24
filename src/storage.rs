@@ -44,6 +44,26 @@ pub struct ScheduleRecord {
     pub last_result: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanStep {
+    pub index: usize,
+    pub title: String,
+    pub status: String, // "pending" | "in_progress" | "done" | "failed" | "skipped"
+    #[serde(default)]
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanRecord {
+    pub id: String,
+    pub title: String,
+    pub goal: String,
+    pub status: String, // "active" | "completed"
+    pub steps: Vec<PlanStep>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 pub struct Storage {
     conn: Mutex<Connection>,
 }
@@ -98,6 +118,15 @@ impl Storage {
                 last_run_at TEXT NOT NULL DEFAULT '',
                 last_status TEXT NOT NULL DEFAULT '',
                 last_result TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS plans (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                goal TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'active',
+                steps_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
             );",
         )
         .map_err(|e| format!("init schema failed: {e}"))?;
@@ -463,6 +492,97 @@ impl Storage {
     pub fn delete_schedule(&self, id: &str) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute("DELETE FROM schedules WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn save_plan(
+        &self,
+        id: &str,
+        title: &str,
+        goal: &str,
+        status: &str,
+        steps: &[PlanStep],
+    ) -> Result<PlanRecord, String> {
+        let now = Utc::now().to_rfc3339();
+        let steps_json = serde_json::to_string(steps).map_err(|e| e.to_string())?;
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let existing_created: Option<String> = conn
+            .query_row("SELECT created_at FROM plans WHERE id = ?1", params![id], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let created_at = existing_created.unwrap_or_else(|| now.clone());
+        conn.execute(
+            "INSERT INTO plans (id, title, goal, status, steps_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+               title = excluded.title,
+               goal = excluded.goal,
+               status = excluded.status,
+               steps_json = excluded.steps_json,
+               updated_at = excluded.updated_at",
+            params![id, title, goal, status, steps_json, created_at, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(PlanRecord {
+            id: id.to_string(),
+            title: title.to_string(),
+            goal: goal.to_string(),
+            status: status.to_string(),
+            steps: steps.to_vec(),
+            created_at,
+            updated_at: now,
+        })
+    }
+
+    pub fn get_plan(&self, id: &str) -> Result<Option<PlanRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let row: Option<(String, String, String, String, String, String, String)> = conn
+            .query_row(
+                "SELECT id, title, goal, status, steps_json, created_at, updated_at FROM plans WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        Ok(row.map(|(id, title, goal, status, sj, created_at, updated_at)| PlanRecord {
+            id,
+            title,
+            goal,
+            status,
+            steps: serde_json::from_str(&sj).unwrap_or_default(),
+            created_at,
+            updated_at,
+        }))
+    }
+
+    pub fn list_plans(&self) -> Result<Vec<PlanRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT id, title, goal, status, steps_json, created_at, updated_at FROM plans ORDER BY updated_at DESC LIMIT 30")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                let sj: String = r.get(4)?;
+                Ok(PlanRecord {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    goal: r.get(2)?,
+                    status: r.get(3)?,
+                    steps: serde_json::from_str(&sj).unwrap_or_default(),
+                    created_at: r.get(5)?,
+                    updated_at: r.get(6)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn delete_plan(&self, id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM plans WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
         Ok(())
     }

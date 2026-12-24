@@ -1,14 +1,19 @@
+use crate::analyzer;
 use crate::bridge;
 use crate::browser::BrowserManager;
 use crate::checkpoint;
 use crate::config::HqAgentConfig;
+use crate::data_lab;
 use crate::desktop;
+use crate::docs;
 use crate::mcp::McpManager;
 use crate::media;
+use crate::planner;
 use crate::plugins;
 use crate::process_mgr::ProcessManager;
 use crate::providers::{LlmImageAttachment, LlmToolDef};
 use crate::py_worker;
+use crate::reports;
 use crate::scheduler;
 use crate::skills;
 use crate::storage::Storage;
@@ -245,6 +250,94 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
             }),
         },
         LlmToolDef {
+            name: "project_analyzer".to_string(),
+            description: "Ultra-fast pure-Rust codebase & project analyzer (Repomix + Aider RepoMap + Tokei): overview (tech stack, LOC, tokens, tree), repomap (symbol & architecture index), dependencies (manifests + secret scan), git_insights (hotspots, contributors, log), pack_context (pack repo into AI-friendly Markdown).".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["overview", "repomap", "dependencies", "git_insights", "pack_context"] },
+                    "path": { "type": "string", "description": "Project root directory (default current workspace)" },
+                    "max_depth": { "type": "integer", "description": "Directory tree depth for overview (default 3)" },
+                    "max_files": { "type": "integer", "description": "Max source files for repomap (default 40)" },
+                    "extensions": { "type": "array", "items": { "type": "string" }, "description": "Optional file extensions filter for pack_context (e.g. ['rs','py'])" },
+                    "output_path": { "type": "string", "description": "Optional output file path for pack_context" }
+                },
+                "required": ["action"]
+            }),
+        },
+        LlmToolDef {
+            name: "document_reader".to_string(),
+            description: "Universal Document-to-Markdown Reader (MarkItDown + Docling + faster-whisper): reads PDF, Word (.docx), Excel (.xlsx/.xls/.csv/.tsv), PowerPoint (.pptx + notes), Audio/Video transcripts (.mp3/.wav/.m4a/.mp4), HTML, JSON/YAML/TOML, ZIP, and Images (Vision).".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path to local document/file" },
+                    "start_page": { "type": "integer", "description": "1-based start page for PDF (default 1)" },
+                    "end_page": { "type": "integer", "description": "1-based end page for PDF (default auto)" },
+                    "sheet": { "type": "string", "description": "Specific Excel sheet name" },
+                    "max_chars": { "type": "integer", "description": "Max output characters (default 20000)" }
+                },
+                "required": ["path"]
+            }),
+        },
+        LlmToolDef {
+            name: "report_generator".to_string(),
+            description: "Executive Multi-Format Report & Chart Studio (DeerFlow + GPT-Researcher): generates publication-ready HTML reports (with KPI cards, tables, Mermaid diagrams), A4 Unicode PDF (via Chrome CDP PrintToPDF), Word (.docx), Excel (.xlsx), PowerPoint (.pptx), and high-DPI charts ('chart' -> PNG returned to Vision).".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "format": { "type": "string", "enum": ["html", "pdf", "docx", "xlsx", "pptx", "chart"] },
+                    "title": { "type": "string", "description": "Report or chart title" },
+                    "subtitle": { "type": "string", "description": "Optional subtitle" },
+                    "author": { "type": "string", "description": "Optional author label" },
+                    "content": { "type": "string", "description": "Full Markdown body (supports tables, ```mermaid blocks, and ![caption](/path/to/chart.png))" },
+                    "kpis": { "type": "array", "items": { "type": "object" }, "description": "Optional KPI summary cards [{label, value, delta}]" },
+                    "sheets": { "type": "array", "items": { "type": "object" }, "description": "For xlsx: [{name, columns, rows}]" },
+                    "slides": { "type": "array", "items": { "type": "object" }, "description": "For pptx: [{title, bullets, image_path}]" },
+                    "chart_type": { "type": "string", "enum": ["bar", "horizontal_bar", "line", "pie"] },
+                    "labels": { "type": "array", "items": { "type": "string" }, "description": "Chart X/category labels" },
+                    "values": { "type": "array", "items": { "type": "number" }, "description": "Chart numeric values" },
+                    "ylabel": { "type": "string", "description": "Optional Y-axis label" },
+                    "output_path": { "type": "string", "description": "Optional output file path" }
+                },
+                "required": ["format", "title"]
+            }),
+        },
+        LlmToolDef {
+            name: "data_analyzer".to_string(),
+            description: "Data Science & Business Analytics Lab (pandas/numpy/scipy/scikit-learn): profile CSV/Excel/JSON/SQLite datasets, run read-only SQL queries, detect numeric anomalies (Z-score & IQR), and forecast numeric trends.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["profile", "query", "anomaly", "forecast"] },
+                    "path": { "type": "string", "description": "Path to CSV, TSV, XLSX, JSON, or SQLite file" },
+                    "sql": { "type": "string", "description": "Read-only SELECT SQL query (table is named 'data' for CSV/Excel/JSON)" },
+                    "column": { "type": "string", "description": "Numeric column name (for anomaly/forecast)" },
+                    "z_threshold": { "type": "number", "description": "Z-score threshold for anomaly (default 2.5)" },
+                    "horizon": { "type": "integer", "description": "Forecast steps ahead (default 5)" }
+                },
+                "required": ["action", "path"]
+            }),
+        },
+        LlmToolDef {
+            name: "task_planner".to_string(),
+            description: "Structured persistent multi-step Task Planner (OpenManus PlanningFlow) stored in SQLite: create_plan, update_step, get_plan, list_plans, complete_plan, delete_plan.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["create_plan", "update_step", "get_plan", "list_plans", "complete_plan", "delete_plan"] },
+                    "plan_id": { "type": "string", "description": "Plan ID" },
+                    "title": { "type": "string", "description": "Plan title (for create_plan)" },
+                    "goal": { "type": "string", "description": "Overall goal (for create_plan)" },
+                    "steps": { "type": "array", "items": { "type": "string" }, "description": "Ordered step titles (for create_plan)" },
+                    "step_index": { "type": "integer", "description": "1-based step index (for update_step)" },
+                    "status": { "type": "string", "enum": ["pending", "in_progress", "done", "failed", "skipped"] },
+                    "notes": { "type": "string", "description": "Optional result notes for the step" }
+                },
+                "required": ["action"]
+            }),
+        },
+        LlmToolDef {
             name: "python_exec".to_string(),
             description: "On-demand lightweight Python worker (reuses Gateway .venv with httpx, websockets, PIL, edge_tts, yaml; exits immediately -> 0 MB idle RAM). Ideal for data processing, CSV/JSON/Excel, charts, image editing, and Python scripts.".to_string(),
             parameters: json!({
@@ -451,6 +544,27 @@ pub fn tool_display_title(tool_name: &str, args: &Value) -> String {
             let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
             format!("Checkpoint: {act}")
         }
+        "project_analyzer" => {
+            let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("overview");
+            format!("Analyze Project: {act}")
+        }
+        "document_reader" => {
+            let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            format!("Read Doc: {}", truncate_chars(p, 48))
+        }
+        "report_generator" => {
+            let fmt = args.get("format").and_then(|v| v.as_str()).unwrap_or("html");
+            let t = args.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            format!("Report ({fmt}): {}", truncate_chars(t, 40))
+        }
+        "data_analyzer" => {
+            let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("profile");
+            format!("Data Lab: {act}")
+        }
+        "task_planner" => {
+            let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
+            format!("Plan: {act}")
+        }
         "schedule_task" => {
             let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
             format!("Schedule: {act}")
@@ -554,6 +668,11 @@ pub async fn execute_tool(
         "skill_manager" | "list_skills" => skills::exec_skill_manager(args, http).await,
         "plugin_manager" => plugins::exec_plugin_manager(args).await,
         "checkpoint_manager" => checkpoint::exec_checkpoint_manager(args, cwd),
+        "project_analyzer" => analyzer::exec_project_analyzer(args, cwd).await,
+        "document_reader" => docs::exec_document_reader(args, cwd).await,
+        "report_generator" => reports::exec_report_generator(args, cwd, http, browser).await,
+        "data_analyzer" => data_lab::exec_data_analyzer(args, cwd).await,
+        "task_planner" => planner::exec_task_planner(args, storage),
         "schedule_task" => scheduler::exec_schedule_task(args, cwd, storage),
         "delegate_task" => Box::pin(subagent::run_subagent_task(args, cwd, storage, http, mcp, procs, browser)).await,
         _ => Err(format!("Unknown tool: {name}")),

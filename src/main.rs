@@ -1,15 +1,20 @@
 mod acp;
+mod analyzer;
 mod bridge;
 mod browser;
 mod checkpoint;
 mod config;
+mod data_lab;
 mod desktop;
+mod docs;
 mod mcp;
 mod media;
+mod planner;
 mod plugins;
 mod process_mgr;
 mod providers;
 mod py_worker;
+mod reports;
 mod scheduler;
 mod security;
 mod skills;
@@ -48,6 +53,7 @@ async fn main() {
 
     if args.iter().any(|a| a == "--check") {
         let cfg = HqAgentConfig::load_or_create();
+        skills::ensure_builtin_master_skills();
         let db = config::db_path();
         let db_ok = Storage::open(&db).is_ok();
         let resolved = cfg.resolve_provider_and_model(None);
@@ -103,6 +109,7 @@ async fn main() {
     }
 
     let _ = HqAgentConfig::load_or_create();
+    skills::ensure_builtin_master_skills();
     let db_path = config::db_path();
     let storage = match Storage::open(&db_path) {
         Ok(s) => s,
@@ -344,5 +351,61 @@ mod tests {
         assert!(summary.contains("2 total window(s), 1 shown"));
         assert!(summary.contains("[Finder] Documents [FOCUSED]"));
         assert!(!summary.contains("(untitled)"));
+    }
+
+    #[tokio::test]
+    async fn test_v4_project_analyzer_planner_and_master_skills() {
+        let _guard = env_lock().lock().await;
+        let tmp_state = TempFileGuard::new("v4_state");
+        std::fs::create_dir_all(&tmp_state.0).expect("mkdir");
+        std::env::set_var("AGENT_COMMAND_STATE_DIR", &tmp_state.0);
+
+        // 1. Master Workflow Skills auto-seed cleanly
+        skills::ensure_builtin_master_skills();
+        assert!(skills::find_skill("deep-project-audit").is_some());
+        assert!(skills::find_skill("executive-report-studio").is_some());
+        assert!(skills::find_skill("deep-research-storm").is_some());
+
+        // 2. Persistent Task Planner lifecycle in SQLite
+        let db = tmp_state.0.join("plans.sqlite");
+        let st = Storage::open(&db).expect("open db");
+        let p_out = planner::exec_task_planner(
+            &json!({
+                "action": "create_plan",
+                "title": "Audit Demo Project",
+                "goal": "Produce full PDF + XLSX executive audit",
+                "steps": ["Analyze codebase", "Profile data", "Generate PDF report"]
+            }),
+            &st,
+        )
+        .expect("create plan");
+        assert!(p_out.contains("Audit Demo Project"));
+        let plans = st.list_plans().expect("list plans");
+        assert_eq!(plans.len(), 1);
+        let pid = plans[0].id.clone();
+        let upd = planner::exec_task_planner(
+            &json!({"action": "update_step", "plan_id": pid, "step_index": 1, "status": "done", "notes": "Mapped 18 files"}),
+            &st,
+        )
+        .expect("update step");
+        assert!(upd.contains("[x] Analyze codebase"));
+        assert!(upd.contains("[~] Profile data"));
+
+        // 3. Pure-Rust Project Analyzer (overview + repomap) on this crate itself
+        let manifest_dir = env!("CARGO_MANIFEST_DIR");
+        let ov = analyzer::exec_project_analyzer(&json!({"action": "overview", "path": manifest_dir}), ".")
+            .await
+            .expect("overview");
+        assert!(ov.contains("Rust (Cargo)"));
+        assert!(ov.contains("Language Breakdown"));
+        let rm = analyzer::exec_project_analyzer(&json!({"action": "repomap", "path": manifest_dir}), ".")
+            .await
+            .expect("repomap");
+        assert!(rm.contains("RepoMap"));
+
+        // 4. Builtin tool count is 27
+        assert_eq!(tools::builtin_tool_defs().len(), 27);
+
+        std::env::remove_var("AGENT_COMMAND_STATE_DIR");
     }
 }
