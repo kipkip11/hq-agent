@@ -2,6 +2,7 @@ use crate::analyzer;
 use crate::bridge;
 use crate::browser::BrowserManager;
 use crate::checkpoint;
+use crate::code_intel;
 use crate::config::HqAgentConfig;
 use crate::data_lab;
 use crate::desktop;
@@ -18,6 +19,7 @@ use crate::scheduler;
 use crate::skills;
 use crate::storage::Storage;
 use crate::subagent;
+use crate::token_opt;
 use base64::Engine;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -59,7 +61,7 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
         },
         LlmToolDef {
             name: "edit_file".to_string(),
-            description: "Perform an exact surgical text replacement inside an existing file.".to_string(),
+            description: "Perform an exact surgical text replacement inside an existing file (auto-creates backup checkpoint).".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -69,6 +71,56 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
                     "replace_all": { "type": "boolean", "description": "Replace all occurrences (default false)" }
                 },
                 "required": ["path", "target", "replacement"]
+            }),
+        },
+        LlmToolDef {
+            name: "multi_edit".to_string(),
+            description: "Atomic batch surgical edit across 1 or multiple files in ONE call (validates all targets first -> 0 partial corruption, auto-creates backup checkpoints, saves 3-5x LLM turns).".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Optional default file path if omitted inside individual edit items" },
+                    "edits": {
+                        "type": "array",
+                        "description": "Ordered list of surgical edits",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string" },
+                                "target": { "type": "string" },
+                                "replacement": { "type": "string" },
+                                "replace_all": { "type": "boolean" }
+                            },
+                            "required": ["target", "replacement"]
+                        }
+                    }
+                },
+                "required": ["edits"]
+            }),
+        },
+        LlmToolDef {
+            name: "code_intel".to_string(),
+            description: "Fast Rust code intelligence & verification: outline (symbols + exact line numbers so you read only needed ranges), find_def, find_refs, verify (auto-detects cargo/flutter/pytest/npm/go & returns RTK-compressed errors), git_diff_summary.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["outline", "find_def", "find_refs", "verify", "git_diff_summary"] },
+                    "path": { "type": "string", "description": "File path (outline) or project directory" },
+                    "symbol": { "type": "string", "description": "Symbol name (find_def / find_refs)" },
+                    "mode": { "type": "string", "enum": ["auto", "check", "test"], "description": "Verify mode (default auto)" }
+                },
+                "required": ["action"]
+            }),
+        },
+        LlmToolDef {
+            name: "tool_search".to_string(),
+            description: "Dynamically activate on-demand specialized toolsets (desktop, browser, reports, data, media_bridges, skills_plugins, automation, all) or search tools by keyword. Keeps base token usage minimal.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "enable_groups": { "type": "array", "items": { "type": "string" }, "description": "Toolset IDs to enable immediately" },
+                    "query": { "type": "string", "description": "Keyword to search & auto-enable matching toolsets" }
+                }
             }),
         },
         LlmToolDef {
@@ -126,15 +178,20 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
         },
         LlmToolDef {
             name: "desktop_control".to_string(),
-            description: "Control desktop OS GUI & capture screenshots (fed directly into Vision): status, screenshot, snapshot, click, type, press, open_app, list_windows, clipboard_read.".to_string(),
+            description: "Full Cross-OS Desktop CUA (Windows UIAutomation, macOS agent-desktop/Quartz, Ubuntu xdotool/wmctrl): status, system_info, screenshot (Vision), snapshot (AX/UIA tree), list_windows, focus_window, click, click_xy, double_click, right_click, type (Unicode-safe), press, hotkey, scroll, open_app, clipboard_read, clipboard_write.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["status", "screenshot", "snapshot", "click", "type", "press", "open_app", "list_windows", "clipboard_read"] },
-                    "app": { "type": "string", "description": "Application name (for snapshot or open_app)" },
-                    "ref": { "type": "string", "description": "Accessibility ref (e.g. @snap:e5 for click/type)" },
-                    "text": { "type": "string", "description": "Text to type (for type)" },
-                    "key": { "type": "string", "description": "Key name to press (for press)" }
+                    "action": { "type": "string", "enum": ["status", "system_info", "screenshot", "snapshot", "list_windows", "focus_window", "click", "click_xy", "double_click", "right_click", "type", "press", "hotkey", "scroll", "open_app", "clipboard_read", "clipboard_write"] },
+                    "app": { "type": "string", "description": "Application/window name (for snapshot, focus_window, open_app)" },
+                    "ref": { "type": "string", "description": "Accessibility ref (e.g. @snap:e5) or Windows UIA control name" },
+                    "target": { "type": "string", "description": "Target window/control name" },
+                    "x": { "type": "integer", "description": "Screen X coordinate (for click/click_xy/double_click/right_click/scroll)" },
+                    "y": { "type": "integer", "description": "Screen Y coordinate" },
+                    "delta": { "type": "integer", "description": "Scroll wheel lines (positive up, negative down)" },
+                    "text": { "type": "string", "description": "Text to type or copy to clipboard" },
+                    "key": { "type": "string", "description": "Key or hotkey chord (e.g. Return, cmd+c, ctrl+s, alt+tab)" },
+                    "include_hidden": { "type": "boolean", "description": "Include hidden windows in list_windows (default false)" }
                 },
                 "required": ["action"]
             }),
@@ -540,6 +597,15 @@ pub fn tool_display_title(tool_name: &str, args: &Value) -> String {
             let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
             format!("Process: {act}")
         }
+        "multi_edit" => {
+            let n = args.get("edits").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+            format!("Multi-Edit ({n} edits)")
+        }
+        "code_intel" => {
+            let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("outline");
+            format!("Code Intel: {act}")
+        }
+        "tool_search" => "Load Toolsets".to_string(),
         "checkpoint_manager" => {
             let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
             format!("Checkpoint: {act}")
@@ -646,6 +712,8 @@ pub async fn execute_tool(
         "read_file" => exec_read_file(args, cwd),
         "write_file" => exec_write_file(args, cwd),
         "edit_file" => exec_edit_file(args, cwd),
+        "multi_edit" => code_intel::exec_multi_edit(args, cwd),
+        "code_intel" => code_intel::exec_code_intel(args, cwd).await,
         "list_dir" => exec_list_dir(args, cwd),
         "search_files" => exec_search_files(args, cwd),
         "run_command" => exec_run_command(args, cwd).await,
@@ -967,7 +1035,7 @@ async fn exec_run_command(args: &Value, cwd: &str) -> Result<String, String> {
             report.push('\n');
         }
     }
-    Ok(report)
+    Ok(token_opt::compress_cli_output(&report, 14_000))
 }
 
 async fn exec_web_fetch(args: &Value, http: &reqwest::Client) -> Result<String, String> {
@@ -1128,14 +1196,14 @@ pub fn build_workspace_context(cwd: &str, load_skills: bool, storage: &Storage) 
         let all_skills = skills::discover_all_skills();
         let hq_skills: Vec<_> = all_skills.iter().filter(|s| s.source == "hq").collect();
         ctx.push_str(&format!(
-            "\n[Kho Skill khả dụng: {} skill tổng cộng (hq={}, agents={}, hermes={}) — dùng tool `skill_manager(action='search'|'read'|'create')` để dùng hoặc tự tạo skill mới]\n",
+            "\n[Skills: {} total (hq={}, agents={}, hermes={})]\n",
             all_skills.len(),
             hq_skills.len(),
             all_skills.iter().filter(|s| s.source == "agents").count(),
             all_skills.iter().filter(|s| s.source == "hermes").count(),
         ));
-        for s in hq_skills.into_iter().take(15) {
-            ctx.push_str(&format!("  * [hq] {}: {}\n", s.name, truncate_chars(&s.description, 100)));
+        for s in hq_skills.into_iter().take(6) {
+            ctx.push_str(&format!("  * {}: {}\n", s.name, truncate_chars(&s.description, 80)));
         }
     }
 

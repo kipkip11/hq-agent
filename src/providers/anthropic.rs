@@ -183,20 +183,45 @@ pub async fn stream_chat(
         "stream": true,
     });
     if !system_parts.is_empty() {
-        payload["system"] = json!(system_parts.join("\n\n"));
+        // Native Anthropic Prompt Caching: mark static system prefix as ephemeral cache breakpoint (up to 90% cheaper!)
+        let sys_blocks: Vec<Value> = system_parts
+            .iter()
+            .enumerate()
+            .map(|(idx, part)| {
+                if idx == 0 {
+                    json!({
+                        "type": "text",
+                        "text": part,
+                        "cache_control": { "type": "ephemeral" }
+                    })
+                } else {
+                    json!({
+                        "type": "text",
+                        "text": part
+                    })
+                }
+            })
+            .collect();
+        payload["system"] = Value::Array(sys_blocks);
     }
     if let Some(t) = temperature {
         payload["temperature"] = json!(t);
     }
     if !tools.is_empty() {
+        let last_tool_idx = tools.len() - 1;
         let wire_tools: Vec<Value> = tools
             .iter()
-            .map(|t| {
-                json!({
+            .enumerate()
+            .map(|(idx, t)| {
+                let mut obj = json!({
                     "name": t.name,
                     "description": t.description,
                     "input_schema": t.parameters,
-                })
+                });
+                if idx == last_tool_idx {
+                    obj["cache_control"] = json!({ "type": "ephemeral" });
+                }
+                obj
             })
             .collect();
         payload["tools"] = Value::Array(wire_tools);

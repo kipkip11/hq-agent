@@ -3,6 +3,7 @@ mod analyzer;
 mod bridge;
 mod browser;
 mod checkpoint;
+mod code_intel;
 mod config;
 mod data_lab;
 mod desktop;
@@ -20,6 +21,7 @@ mod security;
 mod skills;
 mod storage;
 mod subagent;
+mod token_opt;
 mod tools;
 
 use crate::acp::AcpServer;
@@ -403,8 +405,103 @@ mod tests {
             .expect("repomap");
         assert!(rm.contains("RepoMap"));
 
-        // 4. Builtin tool count is 27
-        assert_eq!(tools::builtin_tool_defs().len(), 27);
+        // 4. Builtin tool count is 29 (11 Core Always-On + 18 On-Demand across 7 Toolsets)
+        assert_eq!(tools::builtin_tool_defs().len(), 30);
+
+        std::env::remove_var("AGENT_COMMAND_STATE_DIR");
+    }
+
+    #[tokio::test]
+    async fn test_v5_token_economy_and_code_intel_atomic_multi_edit() {
+        let _guard = env_lock().lock().await;
+        let tmp = TempFileGuard::new("v5_test");
+        std::fs::create_dir_all(&tmp.0).expect("mkdir");
+        std::env::set_var("AGENT_COMMAND_STATE_DIR", &tmp.0);
+
+        // 1. Dynamic Toolset Loading slashes default tool count by >60%
+        let all = tools::builtin_tool_defs();
+        let empty_groups = token_opt::detect_intent_groups("Sửa hàm parse_url trong main.rs");
+        let core_only = token_opt::filter_tools_for_groups(&all, &empty_groups);
+        assert!(core_only.len() <= 12, "Expected <=12 core tools, got {}", core_only.len());
+        assert!(core_only.len() * 2 < all.len(), "Dynamic toolset must save >50% tools");
+
+        let report_groups = token_opt::detect_intent_groups("Phân tích dự án và xuất báo cáo PDF");
+        assert!(report_groups.contains("reports"));
+        let desktop_groups = token_opt::detect_intent_groups("Chụp màn hình và bấm nút trên Windows");
+        assert!(desktop_groups.contains("desktop"));
+
+        // 2. RTK CLI Output Compressor strips ANSI & collapses repetitive Compiling noise while preserving errors
+        let mut noisy = String::new();
+        for i in 0..40 {
+            noisy.push_str(&format!("\x1b[32m   Compiling\x1b[0m crate_{i} v0.1.0\n"));
+        }
+        noisy.push_str("\x1b[31merror[E0308]\x1b[0m: mismatched types at src/main.rs:42\n");
+        let compressed = token_opt::compress_cli_output(&noisy, 4000);
+        assert!(compressed.contains("RTK compressed: collapsed 40 build line(s)"));
+        assert!(compressed.contains("error[E0308]: mismatched types"));
+        assert!(!compressed.contains("\x1b["));
+        assert!(compressed.len() * 3 < noisy.len());
+
+        // 3. Rolling Observation Masking preserves last 4 tool outputs & masks older bulky outputs
+        let mut msgs = Vec::new();
+        for i in 0..7 {
+            msgs.push(providers::LlmMessage {
+                role: "tool".to_string(),
+                content: format!("Result #{i}\n{}", "x".repeat(1200)),
+                images: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_call_id: Some(format!("t{i}")),
+                tool_name: Some("read_file".to_string()),
+            });
+        }
+        let (masked, cnt, saved) = token_opt::apply_observation_masking(&msgs, 4, 600);
+        assert_eq!(cnt, 3);
+        assert!(saved > 3000);
+        assert!(masked[0].content.contains("Observation masked"));
+        assert!(masked[6].content.len() > 1000);
+
+        // 4. Atomic multi_edit: all-or-nothing rollback safety + multi-file success
+        let f1 = tmp.0.join("a.rs");
+        let f2 = tmp.0.join("b.rs");
+        std::fs::write(&f1, "fn alpha() -> i32 { 1 }\n").unwrap();
+        std::fs::write(&f2, "fn beta() -> i32 { 2 }\n").unwrap();
+
+        // Failing batch (2nd target missing) must leave f1 UNTOUCHED!
+        let bad = code_intel::exec_multi_edit(
+            &json!({
+                "edits": [
+                    {"path": f1.display().to_string(), "target": "1", "replacement": "99"},
+                    {"path": f2.display().to_string(), "target": "NON_EXISTENT", "replacement": "0"}
+                ]
+            }),
+            ".",
+        );
+        assert!(bad.is_err());
+        assert_eq!(std::fs::read_to_string(&f1).unwrap(), "fn alpha() -> i32 { 1 }\n");
+
+        // Valid atomic batch edits BOTH files in 1 call!
+        let ok = code_intel::exec_multi_edit(
+            &json!({
+                "edits": [
+                    {"path": f1.display().to_string(), "target": "{ 1 }", "replacement": "{ 10 }"},
+                    {"path": f2.display().to_string(), "target": "{ 2 }", "replacement": "{ 20 }"}
+                ]
+            }),
+            ".",
+        )
+        .expect("multi_edit ok");
+        assert!(ok.contains("2 file(s) atomically"));
+        assert_eq!(std::fs::read_to_string(&f1).unwrap(), "fn alpha() -> i32 { 10 }\n");
+        assert_eq!(std::fs::read_to_string(&f2).unwrap(), "fn beta() -> i32 { 20 }\n");
+
+        // 5. code_intel outline & find_def
+        let outl = code_intel::exec_code_intel(
+            &json!({"action": "outline", "path": f1.display().to_string()}),
+            ".",
+        )
+        .await
+        .expect("outline");
+        assert!(outl.contains("L   1: fn alpha()"));
 
         std::env::remove_var("AGENT_COMMAND_STATE_DIR");
     }

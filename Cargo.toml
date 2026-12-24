@@ -1,8 +1,8 @@
 [package]
 name = "hq-agent"
-version = "4.0.0"
+version = "5.0.0"
 edition = "2021"
-description = "HQ Agent v4.0 SuperAgent — Hybrid Rust Core + On-Demand Python (27 Native Tools: Project Analyzer/RepoMap, Universal Document Reader, Multi-Format Report Studio HTML/PDF/DOCX/XLSX/PPTX/Charts, Data Science Lab, Persistent Task Planner, Browser CDP, Desktop Vision, Chat Bridges, Media/TTS/Video, File Checkpoints, AST Security Guard & MCP OAuth)"
+description = "HQ Agent v5.0 Turbo SuperAgent — Ultra Token-Efficient Hybrid Rust + On-Demand Python (30 Native Tools: 4-Tier Token Economy [Dynamic Toolsets, RTK CLI Compressor, Observation Masking, Prompt Caching], Parallel Tool Execution, SOTA Coding [multi_edit, code_intel], Full Cross-OS Desktop CUA [Windows UIA/macOS/Ubuntu], Project Analyzer, Universal Doc Reader, Multi-Format Report Studio & Data Lab)"
 license = "MIT"
 
 [[bin]]

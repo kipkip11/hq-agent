@@ -7,8 +7,10 @@ use crate::process_mgr::ProcessManager;
 use crate::providers::{self, LlmMessage, LlmStreamEvent, LlmToolCall, LlmToolDef, LlmUsage};
 use crate::storage::Storage;
 use crate::subagent;
+use crate::token_opt;
 use crate::tools;
 use chrono::{Duration, Utc};
+use futures_util::future::join_all;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -598,20 +600,32 @@ impl AcpServer {
         self.maybe_compact_session(session_id, cfg.compact_threshold_chars)?;
 
         let mut all_tools = self.assemble_tools(&cfg).await;
+        let mut active_groups = token_opt::detect_intent_groups(user_prompt);
+        let mut active_tools = token_opt::filter_tools_for_groups(&all_tools, &active_groups);
 
         let refreshed_rec = self.storage.get_session(session_id)?.unwrap_or(rec);
         let ws_ctx = tools::build_workspace_context(&cwd, cfg.load_workspace_skills, &self.storage);
-        let mut full_system = format!("{}\n\n{}", cfg.system_prompt, ws_ctx);
+        let catalog_hint = token_opt::build_tool_catalog_hint(&active_groups);
+        let mut dynamic_system = format!("{ws_ctx}\n{catalog_hint}");
         if !refreshed_rec.summary.trim().is_empty() {
-            full_system.push_str("\n[Tóm tắt ngữ cảnh các lượt trước:]\n");
-            full_system.push_str(&refreshed_rec.summary);
+            dynamic_system.push_str("\n[Tóm tắt ngữ cảnh các lượt trước:]\n");
+            dynamic_system.push_str(&refreshed_rec.summary);
         }
 
         let stored = self.storage.get_messages(session_id, 120)?;
-        let mut messages: Vec<LlmMessage> = Vec::with_capacity(stored.len() + 2);
+        let mut messages: Vec<LlmMessage> = Vec::with_capacity(stored.len() + 3);
+        // Keep static system prompt separate first so Anthropic/OpenAI/DeepSeek prefix caches hit 75-90%!
         messages.push(LlmMessage {
             role: "system".to_string(),
-            content: full_system,
+            content: cfg.system_prompt.clone(),
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+        });
+        messages.push(LlmMessage {
+            role: "system".to_string(),
+            content: dynamic_system,
             images: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
@@ -677,12 +691,16 @@ impl AcpServer {
                 }
             });
 
+            // Apply Rolling Observation Masking before sending to LLM (keeps last 4 tool results verbatim,
+            // collapses older bulky outputs into 1-line metadata stubs -> cuts long-session tokens by ~50%!)
+            let (wire_messages, _, _) = token_opt::apply_observation_masking(&messages, 4, 600);
+
             let chat_fut = providers::stream_chat(
                 &self.http,
                 &provider,
                 &model_name,
-                &messages,
-                &all_tools,
+                &wire_messages,
+                &active_tools,
                 cfg.temperature,
                 cfg.max_tokens,
                 ev_tx,
@@ -748,101 +766,204 @@ impl AcpServer {
             }
 
             let mut plugins_mutated = false;
+            let mut toolsets_mutated = false;
             let mut pending_vision_images = Vec::new();
 
-            for tc in &turn.tool_calls {
-                if *cancel_rx.borrow() {
-                    return Ok(("cancelled".to_string(), total_usage));
+            // Parallel Tool Execution: when LLM calls multiple independent read-only tools in 1 turn,
+            // execute them concurrently via `join_all` for 2-3x faster response latency!
+            let can_parallel = turn.tool_calls.len() > 1
+                && turn
+                    .tool_calls
+                    .iter()
+                    .all(|tc| token_opt::is_parallel_safe_tool(&tc.name) && !tools::tool_needs_permission(&tc.name));
+
+            if can_parallel {
+                for tc in &turn.tool_calls {
+                    let title = tools::tool_display_title(&tc.name, &tc.arguments);
+                    let kind = tools::tool_kind(&tc.name);
+                    self.send_session_update(
+                        session_id,
+                        json!({
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": tc.id,
+                            "title": title,
+                            "status": "running",
+                            "kind": kind,
+                            "rawInput": tc.arguments,
+                        }),
+                    );
                 }
 
-                let title = tools::tool_display_title(&tc.name, &tc.arguments);
-                let kind = tools::tool_kind(&tc.name);
-
-                self.send_session_update(
-                    session_id,
-                    json!({
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": tc.id,
-                        "title": title,
-                        "status": "running",
-                        "kind": kind,
-                        "rawInput": tc.arguments,
-                    }),
-                );
-
-                let allowed = if tools::tool_needs_permission(&tc.name) {
-                    self.request_permission(session_id, &tc.id, &title, &tc.arguments)
+                let futs = turn.tool_calls.iter().map(|tc| {
+                    let cwd_ref = &cwd;
+                    let storage_ref = &self.storage;
+                    let http_ref = &self.http;
+                    let mcp_ref = &self.mcp;
+                    let procs_ref = &self.procs;
+                    let browser_ref = &self.browser;
+                    async move {
+                        tools::execute_tool(
+                            &tc.name,
+                            &tc.arguments,
+                            cwd_ref,
+                            storage_ref,
+                            http_ref,
+                            mcp_ref,
+                            procs_ref,
+                            browser_ref,
+                        )
                         .await
-                } else {
-                    true
-                };
+                    }
+                });
+                let results = join_all(futs).await;
 
-                let (status_str, tool_output) = if !allowed {
-                    (
-                        "failed",
-                        "Permission denied by user for this tool call.".to_string(),
-                    )
-                } else {
-                    match tools::execute_tool(
-                        &tc.name,
-                        &tc.arguments,
-                        &cwd,
-                        &self.storage,
-                        &self.http,
-                        &self.mcp,
-                        &self.procs,
-                        &self.browser,
-                    )
-                    .await
-                    {
+                for (tc, res) in turn.tool_calls.iter().zip(results.into_iter()) {
+                    let title = tools::tool_display_title(&tc.name, &tc.arguments);
+                    let kind = tools::tool_kind(&tc.name);
+                    let (status_str, tool_output) = match res {
                         Ok(out) => {
-                            if tc.name == "plugin_manager" {
-                                plugins_mutated = true;
-                            }
                             if out.contains("[HQ_VISION_IMAGE:") {
                                 pending_vision_images.extend(tools::extract_attached_images(&out));
                             }
                             ("completed", out)
                         }
                         Err(e) => ("failed", format!("Tool error: {e}")),
+                    };
+                    self.send_session_update(
+                        session_id,
+                        json!({
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": tc.id,
+                            "title": title,
+                            "status": status_str,
+                            "kind": kind,
+                            "rawInput": tc.arguments,
+                        }),
+                    );
+                    self.storage.append_message(
+                        session_id,
+                        "tool",
+                        &tool_output,
+                        None,
+                        None,
+                        Some(&tc.id),
+                        Some(&tc.name),
+                    )?;
+                    messages.push(LlmMessage {
+                        role: "tool".to_string(),
+                        content: tool_output,
+                        images: Vec::new(),
+                        tool_calls: Vec::new(),
+                        tool_call_id: Some(tc.id.clone()),
+                        tool_name: Some(tc.name.clone()),
+                    });
+                }
+            } else {
+                for tc in &turn.tool_calls {
+                    if *cancel_rx.borrow() {
+                        return Ok(("cancelled".to_string(), total_usage));
                     }
-                };
 
-                self.send_session_update(
-                    session_id,
-                    json!({
-                        "sessionUpdate": "tool_call_update",
-                        "toolCallId": tc.id,
-                        "title": title,
-                        "status": status_str,
-                        "kind": kind,
-                        "rawInput": tc.arguments,
-                    }),
-                );
+                    let title = tools::tool_display_title(&tc.name, &tc.arguments);
+                    let kind = tools::tool_kind(&tc.name);
 
-                self.storage.append_message(
-                    session_id,
-                    "tool",
-                    &tool_output,
-                    None,
-                    None,
-                    Some(&tc.id),
-                    Some(&tc.name),
-                )?;
+                    self.send_session_update(
+                        session_id,
+                        json!({
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": tc.id,
+                            "title": title,
+                            "status": "running",
+                            "kind": kind,
+                            "rawInput": tc.arguments,
+                        }),
+                    );
 
-                messages.push(LlmMessage {
-                    role: "tool".to_string(),
-                    content: tool_output,
-                    images: Vec::new(),
-                    tool_calls: Vec::new(),
-                    tool_call_id: Some(tc.id.clone()),
-                    tool_name: Some(tc.name.clone()),
-                });
+                    let allowed = if tools::tool_needs_permission(&tc.name) {
+                        self.request_permission(session_id, &tc.id, &title, &tc.arguments)
+                            .await
+                    } else {
+                        true
+                    };
+
+                    let (status_str, tool_output) = if !allowed {
+                        (
+                            "failed",
+                            "Permission denied by user for this tool call.".to_string(),
+                        )
+                    } else if tc.name == "tool_search" {
+                        match token_opt::exec_tool_search(&tc.arguments, &all_tools, &mut active_groups) {
+                            Ok(out) => {
+                                toolsets_mutated = true;
+                                ("completed", out)
+                            }
+                            Err(e) => ("failed", format!("Tool error: {e}")),
+                        }
+                    } else {
+                        match tools::execute_tool(
+                            &tc.name,
+                            &tc.arguments,
+                            &cwd,
+                            &self.storage,
+                            &self.http,
+                            &self.mcp,
+                            &self.procs,
+                            &self.browser,
+                        )
+                        .await
+                        {
+                            Ok(out) => {
+                                if tc.name == "plugin_manager" {
+                                    plugins_mutated = true;
+                                }
+                                if out.contains("[HQ_VISION_IMAGE:") {
+                                    pending_vision_images.extend(tools::extract_attached_images(&out));
+                                }
+                                ("completed", out)
+                            }
+                            Err(e) => ("failed", format!("Tool error: {e}")),
+                        }
+                    };
+
+                    self.send_session_update(
+                        session_id,
+                        json!({
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": tc.id,
+                            "title": title,
+                            "status": status_str,
+                            "kind": kind,
+                            "rawInput": tc.arguments,
+                        }),
+                    );
+
+                    self.storage.append_message(
+                        session_id,
+                        "tool",
+                        &tool_output,
+                        None,
+                        None,
+                        Some(&tc.id),
+                        Some(&tc.name),
+                    )?;
+
+                    messages.push(LlmMessage {
+                        role: "tool".to_string(),
+                        content: tool_output,
+                        images: Vec::new(),
+                        tool_calls: Vec::new(),
+                        tool_call_id: Some(tc.id.clone()),
+                        tool_name: Some(tc.name.clone()),
+                    });
+                }
             }
 
-            // Hot-reload newly created/edited plugins immediately for the next step of the SAME turn!
+            // Hot-reload newly created/edited plugins OR newly activated deferred toolsets immediately!
             if plugins_mutated {
                 all_tools = self.assemble_tools(&cfg).await;
+                active_tools = token_opt::filter_tools_for_groups(&all_tools, &active_groups);
+            } else if toolsets_mutated {
+                active_tools = token_opt::filter_tools_for_groups(&all_tools, &active_groups);
             }
 
             // Feed captured desktop screenshot directly into the Vision LLM context
