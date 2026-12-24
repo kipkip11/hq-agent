@@ -91,6 +91,20 @@ pub const TOOL_GROUPS: &[ToolGroupSpec] = &[
             "delegate", "chia việc", "song song", "hẹn giờ",
         ],
     },
+    ToolGroupSpec {
+        id: "design",
+        summary: "HQ Design Studio Pro — Web, Mobile App (iOS/Android/Flutter/SwiftUI) & Graphic/Brand Design (DESIGN.md, multi-platform tokens, WCAG 2.2 audit, Retina 2x CDP visual preview & SVG asset/icon kits)",
+        tools: &["design_studio"],
+        keywords: &[
+            "thiết kế", "design", "giao diện", "ui ", " ux", "ui/ux", "mockup", "wireframe",
+            "prototype", "landing page", "trang chủ", "mobile app", "app di động", "flutter",
+            "swiftui", "liquid glass", "poster", "banner", "logo", "svg", "brand", "thương hiệu",
+            "name card", "danh thiếp", "social card", "bảng màu", "palette", "typography",
+            "font", "wcag", "contrast", "tương phản", "design.md", "design token", "theme",
+            "brochure", "packaging", "bao bì", "pitch deck", "app icon", "favicon", "thẩm mỹ",
+            "critique", "đánh bóng ui", "bố cục", "layout",
+        ],
+    },
 ];
 
 /// Zero-roundtrip bilingual intent detector: pre-activates only relevant tool groups for turn 1.
@@ -417,4 +431,16 @@ pub fn is_parallel_safe_tool(name: &str) -> bool {
             | "memory_read"
             | "session_search"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_design_group_bilingual_and_zero_false_positive() {
+        assert!(detect_intent_groups("Hãy thiết kế giao diện app di động Flutter chuẩn Liquid Glass").contains("design"));
+        assert!(detect_intent_groups("Design a Swiss poster and logo SVG with WCAG contrast audit").contains("design"));
+        assert!(!detect_intent_groups("Fix the SQLite connection leak in storage.rs").contains("design"));
+    }
 }

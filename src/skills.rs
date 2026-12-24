@@ -75,6 +75,75 @@ Khi người dùng yêu cầu nghiên cứu một chủ đề, công nghệ ho�
 3. **Kiểm chứng chéo**: So sánh ít nhất 2 nguồn độc lập cho các con số quan trọng; ghi rõ ngày cập nhật và URL nguồn.\n\
 4. **Tổng hợp & Xuất báo cáo**: Trình bày rõ ràng, bảng so sánh phương án, khuyến nghị tối ưu, và xuất PDF/DOCX/HTML bằng `report_generator` nếu người dùng yêu cầu.\n",
         ),
+        (
+            "hq-web-design-pro",
+            "---\n\
+name: hq-web-design-pro\n\
+description: Thiết kế Web & SaaS UI đẳng cấp studio (tổng hợp tinh hoa ui-ux-pro-max, impeccable, awesome-design-md, anthropic/frontend-design) — chống giao diện AI đại trà, chuẩn DESIGN.md & vòng lặp Visual Self-Critique.\n\
+---\n\
+# HQ Web Design Pro Workflow\n\n\
+Khi thiết kế Website, Landing Page, SaaS Dashboard hoặc Web App:\n\
+1. **Khởi tạo Hệ thống Thiết kế (`design_studio(action='generate_design_system')`)**:\n\
+   - Chọn hướng thẩm mỹ có chủ đích phù hợp ngành nghề (tuyệt đối tránh gradient tím-hồng AI đại trà, emoji lấp lánh trên nút, hay bố cục 3 thẻ tròn lặp lại nhàm chán).\n\
+   - Luôn xuất `DESIGN.md` chuẩn 9 phần + CSS/Tailwind tokens với font an toàn dấu tiếng Việt (`Be Vietnam Pro`, `Plus Jakarta Sans`, `Inter`).\n\
+2. **Xây dựng giao diện sắc nét**:\n\
+   - Phân cấp thị giác rõ ràng (1 điểm nhấn chính trên mỗi khung nhìn), lưới khoảng cách 8pt, số liệu dạng `tabular-nums`, trạng thái hover/focus/disabled đầy đủ, tương thích responsive Mobile/Tablet/Desktop và Dark Mode.\n\
+3. **Kiểm định WCAG 2.2 (`design_studio(action='audit_accessibility')`)**:\n\
+   - Đảm bảo tương phản văn bản ≥ 4.5:1 (AA), nút bấm ≥ 40–44px, có `alt` và `prefers-reduced-motion`.\n\
+4. **Render ảnh thật & Tự phê bình (`design_studio(action='render_preview', preset='desktop'|'iphone')`)**:\n\
+   - Tự quan sát ảnh Retina 2x được trả về qua `[HQ_VISION_IMAGE]`; nếu thấy tràn chữ, mất cân đối khoảng trắng hoặc lệch trục thì sửa ngay trước khi bàn giao.\n",
+        ),
+        (
+            "hq-mobile-app-design",
+            "---\n\
+name: hq-mobile-app-design\n\
+description: Thiết kế Mobile App chuyên sâu cho iOS, Android, Flutter, SwiftUI, React Native & Jetpack Compose theo chuẩn Apple HIG (iOS 26 / Liquid Glass), Material Design 3 & awesome-ios-design-md.\n\
+---\n\
+# HQ Mobile App Design Workflow\n\n\
+Khi thiết kế hoặc cải tiến giao diện Mobile App:\n\
+1. **Sinh Design System & Native Tokens (`design_studio(action='generate_design_system', platform='flutter'|'swiftui'|'compose'|'react-native')`)**:\n\
+   - Xuất trực tiếp `DESIGN.md` + mã token gốc (`ThemeData` Dart, `DesignTokens.swift`, `ColorScheme` Compose, hoặc `designTokens.ts`).\n\
+2. **Quy chuẩn Mobile Ergonomics & Platform HIG**:\n\
+   - **Vùng ngón cái (Thumb-Zone):** Đặt hành động chính ở 1/3 dưới màn hình; thanh điều hướng đáy tối đa 3–5 tab.\n\
+   - **Touch Target:** Tối thiểu `44×44pt` (iOS) / `48×48dp` (Android), khoảng cách giữa các nút ≥ 8pt.\n\
+   - **Safe Area:** Luôn bọc `SafeArea` tránh Dynamic Island, thanh trạng thái và Home Indicator.\n\
+   - **Typography & Dark Mode:** Chữ nội dung tối thiểu 15–16pt, hỗ trợ Dynamic Type / font scaling và bề mặt Dark Mode phân tầng (không dùng `#000` phẳng toàn bộ).\n\
+3. **Dựng Interactive Prototype & Soi trên khung iPhone/Android thật**:\n\
+   - Gọi `design_studio(action='render_preview', preset='iphone', device_frame=true)` (hoặc `preset='android'`) để kiểm tra thực tế trên tỷ lệ `393×852` / `412×915` Retina 2x.\n",
+        ),
+        (
+            "hq-graphic-brand-studio",
+            "---\n\
+name: hq-graphic-brand-studio\n\
+description: Thiết kế ấn phẩm đồ họa & nhận diện thương hiệu (Poster, Banner, Social Post/Story, Logo/SVG, App Icon Kit, Name Card, Brand Board, Packaging, Pitch Deck) lấy cảm hứng từ anthropic/canvas-design & Swiss Graphic Design.\n\
+---\n\
+# HQ Graphic & Brand Studio Workflow\n\n\
+Khi người dùng yêu cầu thiết kế sản phẩm đồ họa ngoài code (Poster, Banner, Logo, Name Card, Social Media, Brand Identity, Pitch Deck):\n\
+1. **Xác lập Triết lý Thị giác & Bảng màu (`design_studio(action='generate_design_system', platform='brand')`)**:\n\
+   - Tối đa 2 họ font chữ (1 Display + 1 Body), tối đa 3 màu chủ đạo (60% nền – 30% cấu trúc – 10% điểm nhấn), đảm bảo lề an toàn in ấn/hiển thị tối thiểu 6–8%.\n\
+2. **Dựng bản thiết kế Vector/HTML-CSS độ phân giải cao**:\n\
+   - Với **Logo / Icon / Biểu tượng:** Viết SVG hình học sắc nét (đảm bảo nhìn rõ từ 24px đến 1024px) và gọi `design_studio(action='export_svg_asset', kit='app_icon'|'favicon')` để xuất đồng loạt SVG + bộ PNG đa kích thước.\n\
+   - Với **Poster / Banner / Social / Name Card / Brand Board:** Dựng HTML/CSS chuẩn kích thước thật và gọi `design_studio(action='render_preview', preset='poster_a4'|'social_square'|'social_story'|'banner_16_9'|'business_card'|'brand_board', export_pdf=true)` để xuất cả **PNG Retina 2x** lẫn **PDF sẵn sàng in ấn**.\n\
+3. **Tự kiểm tra thẩm mỹ trên ảnh xuất ra**: Soi kỹ dấu tiếng Việt, độ sắc nét tương phản, căn lề và không để chữ chạm mép.\n",
+        ),
+        (
+            "hq-design-critique-audit",
+            "---\n\
+name: hq-design-critique-audit\n\
+description: Quy trình kiểm định, phê bình và đánh bóng UI/UX toàn diện (Impeccable critique/audit/polish + WCAG 2.2 + Nielsen Heuristics + Visual Screenshot QA).\n\
+---\n\
+# HQ Design Critique & Audit Workflow\n\n\
+Khi người dùng yêu cầu đánh giá, sửa xấu hoặc nâng cấp một giao diện có sẵn:\n\
+1. **Kiểm toán định lượng (`design_studio(action='audit_accessibility')`)**: Quét mã nguồn & đo tỷ lệ tương phản WCAG 2.2 chính xác.\n\
+2. **Chụp ảnh thực tế đa màn hình (`design_studio(action='render_preview')`)**: Render ở cả `desktop` (`1440×900`) và `iphone` (`393×852`) để phát hiện lỗi tràn ngang, vỡ chữ, mật độ dày đặc hoặc mất cân bằng thị giác.\n\
+3. **Phê bình 5 trục theo thứ tự ưu tiên**:\n\
+   - **P0 Accessibility (Critical):** Tương phản, touch target, focus, alt/aria.\n\
+   - **P1 Hierarchy & Layout:** Mắt người dùng có thấy CTA chính trong 3 giây đầu không?\n\
+   - **P2 Typography & Spacing:** Cỡ chữ, độ cao dòng tiếng Việt, nhịp khoảng trắng 8pt.\n\
+   - **P3 Platform Craft:** Chuẩn iOS/Android/Web, Dark Mode, trạng thái Empty/Loading/Error.\n\
+   - **P4 Polish & Motion:** Bo góc đồng bộ, đổ bóng tinh tế, micro-interaction.\n\
+4. **Đề xuất & áp dụng chỉnh sửa chuẩn xác**, sau đó render lại để chứng minh sự cải thiện (Before → After).\n",
+        ),
     ];
 
     let root = hq_skills_dir();

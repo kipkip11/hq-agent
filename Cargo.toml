@@ -1,8 +1,8 @@
 [package]
 name = "hq-agent"
-version = "5.1.0"
+version = "5.2.0"
 edition = "2021"
-description = "HQ Agent v5.1 Zero-Amnesia SuperAgent — Hybrid Rust + On-Demand Python (30 Native Tools, Auto-Episodic FTS5 Memory & Cross-Provider Continuity, 4-Tier Token Economy, Parallel Tool Execution, SOTA Coding, Full Cross-OS Desktop CUA, Project Analyzer, Universal Doc Reader, Multi-Format Report Studio & Data Lab)"
+description = "HQ Agent v5.2 Design Studio Pro SuperAgent — Hybrid Rust + On-Demand Python (31 Native Tools incl. HQ Design Studio Pro: DESIGN.md, Multi-Platform Tokens, WCAG 2.2 Audit, Retina 2x CDP Visual Preview & SVG Asset Exporter + Auto-Episodic FTS5 Memory, 4-Tier Token Economy, Parallel Tool Execution & Cross-OS Desktop CUA)"
 license = "MIT"
 
 [[bin]]

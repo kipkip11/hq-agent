@@ -6,6 +6,7 @@ mod checkpoint;
 mod code_intel;
 mod config;
 mod data_lab;
+mod design_studio;
 mod desktop;
 mod docs;
 mod mcp;
@@ -406,8 +407,12 @@ mod tests {
             .expect("repomap");
         assert!(rm.contains("RepoMap"));
 
-        // 4. Builtin tool count is 29 (11 Core Always-On + 18 On-Demand across 7 Toolsets)
-        assert_eq!(tools::builtin_tool_defs().len(), 30);
+        // 4. Builtin tool count is 31 (11 Core Always-On + 20 On-Demand across 8 Toolsets incl. design_studio)
+        assert_eq!(tools::builtin_tool_defs().len(), 31);
+        assert!(skills::find_skill("hq-web-design-pro").is_some());
+        assert!(skills::find_skill("hq-mobile-app-design").is_some());
+        assert!(skills::find_skill("hq-graphic-brand-studio").is_some());
+        assert!(skills::find_skill("hq-design-critique-audit").is_some());
 
         std::env::remove_var("AGENT_COMMAND_STATE_DIR");
     }

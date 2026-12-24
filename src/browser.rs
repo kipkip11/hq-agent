@@ -624,6 +624,175 @@ impl BrowserManager {
         }
         Ok(bytes.len())
     }
+
+    /// Render a local HTML/SVG file to a crisp Retina PNG screenshot (and optional print-ready PDF)
+    /// at exact viewport dimensions & deviceScaleFactor via Chrome/Edge CDP.
+    pub async fn capture_html_preview(
+        &self,
+        http: &reqwest::Client,
+        custom_cdp_url: &str,
+        default_port: u16,
+        html_path: &std::path::Path,
+        out_png: &std::path::Path,
+        width: u32,
+        height: u32,
+        scale: f64,
+        full_page: bool,
+        mobile: bool,
+        out_pdf: Option<&std::path::Path>,
+    ) -> Result<(usize, Option<usize>), String> {
+        if default_port >= 1024 {
+            self.cdp_port.store(default_port as u64, Ordering::SeqCst);
+        }
+        let abs = fs::canonicalize(html_path).unwrap_or_else(|_| html_path.to_path_buf());
+        let file_url = if cfg!(windows) {
+            format!("file:///{}", abs.display().to_string().replace('\\', "/"))
+        } else {
+            format!("file://{}", abs.display())
+        };
+
+        let base_url = self
+            .ensure_browser(http, custom_cdp_url, false, "design_renderer")
+            .await?;
+        let (ws_url, _, _) = self.active_page_ws(http, &base_url).await?;
+        let _ = self.cdp_call(&ws_url, "Page.enable", json!({})).await;
+        let _ = self.cdp_call(&ws_url, "Runtime.enable", json!({})).await;
+
+        let clamped_w = width.clamp(16, 4096);
+        let clamped_h = height.clamp(16, 8192);
+        let clamped_scale = scale.clamp(1.0, 3.0);
+
+        let _ = self
+            .cdp_call(
+                &ws_url,
+                "Emulation.setDeviceMetricsOverride",
+                json!({
+                    "width": clamped_w,
+                    "height": clamped_h,
+                    "deviceScaleFactor": clamped_scale,
+                    "mobile": mobile,
+                }),
+            )
+            .await;
+
+        let _ = self
+            .cdp_call(&ws_url, "Page.navigate", json!({ "url": file_url }))
+            .await?;
+        // Wait for layout, web fonts, and SVG filters to settle
+        sleep(Duration::from_millis(650)).await;
+        let _ = self
+            .cdp_call(
+                &ws_url,
+                "Runtime.evaluate",
+                json!({
+                    "expression": "Promise.race([document.fonts ? document.fonts.ready : Promise.resolve(), new Promise(r => setTimeout(r, 1200))])",
+                    "awaitPromise": true,
+                    "returnByValue": true
+                }),
+            )
+            .await;
+        sleep(Duration::from_millis(180)).await;
+
+        if full_page {
+            if let Ok(metrics) = self
+                .cdp_call(
+                    &ws_url,
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": "Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)",
+                        "returnByValue": true
+                    }),
+                )
+                .await
+            {
+                if let Some(sh) = metrics
+                    .get("result")
+                    .and_then(|r| r.get("value"))
+                    .and_then(|v| v.as_f64())
+                {
+                    let target_h = (sh.ceil() as u32).clamp(clamped_h, 8192);
+                    if target_h > clamped_h {
+                        let _ = self
+                            .cdp_call(
+                                &ws_url,
+                                "Emulation.setDeviceMetricsOverride",
+                                json!({
+                                    "width": clamped_w,
+                                    "height": target_h,
+                                    "deviceScaleFactor": clamped_scale,
+                                    "mobile": mobile,
+                                }),
+                            )
+                            .await;
+                        sleep(Duration::from_millis(150)).await;
+                    }
+                }
+            }
+        }
+
+        let shot = self
+            .cdp_call(
+                &ws_url,
+                "Page.captureScreenshot",
+                json!({
+                    "format": "png",
+                    "fromSurface": true,
+                    "captureBeyondViewport": full_page
+                }),
+            )
+            .await?;
+        let b64 = shot
+            .get("data")
+            .and_then(|v| v.as_str())
+            .ok_or("CDP Page.captureScreenshot returned no image data")?;
+        let png_bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| format!("Decode PNG base64 failed: {e}"))?;
+        if let Some(parent) = out_png.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(out_png, &png_bytes).map_err(|e| format!("Save preview PNG failed: {e}"))?;
+
+        let mut pdf_size = None;
+        if let Some(pdf_path) = out_pdf {
+            let paper_w = (clamped_w as f64 / 96.0).clamp(2.0, 24.0);
+            let paper_h = (clamped_h as f64 / 96.0).clamp(2.0, 36.0);
+            let pdf_res = self
+                .cdp_call(
+                    &ws_url,
+                    "Page.printToPDF",
+                    json!({
+                        "printBackground": true,
+                        "preferCSSPageSize": true,
+                        "paperWidth": paper_w,
+                        "paperHeight": paper_h,
+                        "marginTop": 0.0,
+                        "marginBottom": 0.0,
+                        "marginLeft": 0.0,
+                        "marginRight": 0.0,
+                        "displayHeaderFooter": false
+                    }),
+                )
+                .await?;
+            if let Some(pb64) = pdf_res.get("data").and_then(|v| v.as_str()) {
+                let pbytes = base64::engine::general_purpose::STANDARD
+                    .decode(pb64)
+                    .map_err(|e| format!("Decode PDF base64 failed: {e}"))?;
+                if let Some(parent) = pdf_path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                fs::write(pdf_path, &pbytes).map_err(|e| format!("Save preview PDF failed: {e}"))?;
+                pdf_size = Some(pbytes.len());
+            }
+        }
+
+        // Close temporary headless design renderer cleanly so zero background Chrome lingers
+        let mut guard = self.child.lock().await;
+        if let Some(mut ch) = guard.take() {
+            let _ = ch.kill().await;
+        }
+        Ok((png_bytes.len(), pdf_size))
+    }
 }
 
 fn resolve_element_selector(args: &Value) -> Result<String, String> {

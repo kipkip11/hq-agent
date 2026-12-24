@@ -5,6 +5,7 @@ use crate::checkpoint;
 use crate::code_intel;
 use crate::config::HqAgentConfig;
 use crate::data_lab;
+use crate::design_studio;
 use crate::desktop;
 use crate::docs;
 use crate::mcp::McpManager;
@@ -494,6 +495,41 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
                 "required": ["task"]
             }),
         },
+        LlmToolDef {
+            name: "design_studio".to_string(),
+            description: "HQ Design Studio Pro — End-to-end UI/UX, Mobile App & Graphic/Brand Design engine: (1) generate_design_system -> 9-section DESIGN.md + platform tokens (CSS/Tailwind/Flutter/SwiftUI/Compose/React Native/JSON) with WCAG 2.2 verification & live ui-ux-pro-max intel; (2) render_preview -> render HTML/SVG/Mobile Mockup/Poster/Banner/Social Card/Brand Board via Chrome CDP at Retina 2x PNG (+ optional PDF) and return [HQ_VISION_IMAGE] for visual self-critique; (3) audit_accessibility -> exact WCAG 2.2 contrast ratio math + UI/Mobile/Anti-Slop static audit; (4) export_svg_asset -> clean SVG + multi-size PNG/App Icon/Favicon kits; (5) list_styles.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["generate_design_system", "render_preview", "audit_accessibility", "export_svg_asset", "list_styles"] },
+                    "project_name": { "type": "string", "description": "Project/brand name (for generate_design_system)" },
+                    "query": { "type": "string", "description": "Industry, product type, or aesthetic description (e.g. 'fintech banking app tiếng việt', 'luxury fashion poster')" },
+                    "style": { "type": "string", "description": "Optional preset id (e.g. apple-liquid-glass, linear-precision, stripe-fintech, poster-swiss-editorial, vietnamese-heritage)" },
+                    "platform": { "type": "string", "description": "Target platform: web, flutter, swiftui, compose, react-native, json, brand, graphic (default web)" },
+                    "output_dir": { "type": "string", "description": "Directory to write DESIGN.md / token files / SVG exports" },
+                    "write_files": { "type": "boolean", "description": "Write DESIGN.md & platform tokens to disk (default true)" },
+                    "preset": { "type": "string", "description": "Preview viewport preset: iphone, android, tablet, desktop, desktop_hd, poster_a4, social_square, social_story, banner_16_9, og_card, business_card, brand_board, logo_square" },
+                    "path": { "type": "string", "description": "Local HTML/SVG/code file path (for render_preview, audit_accessibility, or export_svg_asset)" },
+                    "html": { "type": "string", "description": "Inline HTML document to render or audit" },
+                    "svg": { "type": "string", "description": "Inline SVG markup to render or export" },
+                    "output_path": { "type": "string", "description": "Optional PNG output path (for render_preview)" },
+                    "width": { "type": "integer", "description": "Custom viewport width in px" },
+                    "height": { "type": "integer", "description": "Custom viewport height in px" },
+                    "scale": { "type": "number", "description": "Device scale factor 1.0..3.0 (default 2.0 Retina)" },
+                    "full_page": { "type": "boolean", "description": "Capture full scrollable page height (default false)" },
+                    "device_frame": { "type": "boolean", "description": "Wrap mobile preview in realistic iPhone/Android bezel frame (default false)" },
+                    "export_pdf": { "type": "boolean", "description": "Also export print-ready PDF alongside PNG (default false)" },
+                    "background": { "type": "string", "description": "Canvas background color for SVG renders (default #FFFFFF or transparent)" },
+                    "fg": { "type": "string", "description": "Foreground color (#RRGGBB or rgb()) for WCAG 2.2 check" },
+                    "bg": { "type": "string", "description": "Background color (#RRGGBB or rgb()) for WCAG 2.2 check" },
+                    "color_pairs": { "type": "array", "description": "List of {fg, bg, label} color pairs to batch-verify WCAG 2.2 contrast" },
+                    "name": { "type": "string", "description": "Asset slug name for render_preview / export_svg_asset" },
+                    "kit": { "type": "string", "description": "Export preset kit for export_svg_asset: app_icon, favicon, or default [256, 512, 1024]" },
+                    "sizes": { "type": "array", "items": { "type": "integer" }, "description": "Custom square PNG export sizes in px" }
+                },
+                "required": ["action"]
+            }),
+        },
     ]
 }
 
@@ -514,7 +550,7 @@ pub fn tool_needs_permission(tool_name: &str) -> bool {
 pub fn tool_kind(tool_name: &str) -> &'static str {
     match tool_name {
         "read_file" | "list_dir" | "search_files" | "memory_read" | "session_search" => "read",
-        "write_file" | "edit_file" | "memory_write" | "skill_manager" | "plugin_manager" => "edit",
+        "write_file" | "edit_file" | "memory_write" | "skill_manager" | "plugin_manager" | "design_studio" => "edit",
         "run_command" | "process_manage" | "desktop_control" | "browser_control" | "python_exec" | "schedule_task" | "delegate_task" => "execute",
         "web_fetch" | "web_search" | "media_generate" | "chat_bridge" => "fetch",
         _ => "other",
@@ -641,6 +677,10 @@ pub fn tool_display_title(tool_name: &str, args: &Value) -> String {
             let t = args.get("task").and_then(|v| v.as_str()).unwrap_or("");
             format!("Subagent: {}", truncate_chars(t, 56))
         }
+        "design_studio" => {
+            let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("list_styles");
+            format!("Design Studio: {act}")
+        }
         _ => tool_name.to_string(),
     }
 }
@@ -745,6 +785,7 @@ pub async fn execute_tool(
         "task_planner" => planner::exec_task_planner(args, storage),
         "schedule_task" => scheduler::exec_schedule_task(args, cwd, storage),
         "delegate_task" => Box::pin(subagent::run_subagent_task(args, cwd, storage, http, mcp, procs, browser)).await,
+        "design_studio" => design_studio::exec_design_studio(args, cwd, http, browser).await,
         _ => Err(format!("Unknown tool: {name}")),
     }?;
     Ok(truncate_chars(&raw_out, MAX_TOOL_OUTPUT_CHARS))
