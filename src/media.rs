@@ -190,12 +190,14 @@ pub async fn exec_media_generate(args: &Value, http: &reqwest::Client) -> Result
 
             // Use on-demand Gateway .venv Python `edge_tts` (free Neural voices, 0 MB idle RAM)
             let py_code = format!(
-                "import asyncio, edge_tts\n\
-                 async def main():\n\
-                     comm = edge_tts.Communicate({text}, {voice})\n\
-                     await comm.save({out})\n\
-                     print('TTS_SAVED:', {out})\n\
-                 asyncio.run(main())\n",
+                concat!(
+                    "import asyncio, edge_tts\n",
+                    "async def main():\n",
+                    "    comm = edge_tts.Communicate({text}, {voice})\n",
+                    "    await comm.save({out})\n",
+                    "    print('TTS_SAVED:', {out})\n",
+                    "asyncio.run(main())\n"
+                ),
                 text = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string()),
                 voice = serde_json::to_string(voice).unwrap_or_else(|_| "\"vi-VN-HoaiMyNeural\"".to_string()),
                 out = serde_json::to_string(&out_path.display().to_string()).unwrap_or_else(|_| "\"out.mp3\"".to_string()),
