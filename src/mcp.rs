@@ -17,20 +17,82 @@ struct McpStdioConn {
     tools: Vec<LlmToolDef>,
 }
 
+struct McpHttpConn {
+    url: String,
+    headers: HashMap<String, String>,
+    session_id: Option<String>,
+    next_id: AtomicU64,
+    tools: Vec<LlmToolDef>,
+}
+
 pub struct McpManager {
-    conns: Mutex<HashMap<String, McpStdioConn>>,
+    stdio_conns: Mutex<HashMap<String, McpStdioConn>>,
+    http_conns: Mutex<HashMap<String, McpHttpConn>>,
     configs: Mutex<HashMap<String, McpServerConfig>>,
+}
+
+fn safe_srv_ident(id: &str) -> String {
+    id.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect()
+}
+
+fn parse_mcp_tools(srv_id: &str, list_res: &Value) -> Vec<LlmToolDef> {
+    let mut tools = Vec::new();
+    let safe_id = safe_srv_ident(srv_id);
+    if let Some(arr) = list_res.get("tools").and_then(|v| v.as_array()) {
+        for item in arr {
+            let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let desc = item
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("MCP tool")
+                .to_string();
+            let schema = item
+                .get("inputSchema")
+                .cloned()
+                .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+            tools.push(LlmToolDef {
+                name: format!("mcp__{safe_id}__{name}"),
+                description: format!("[MCP:{srv_id}] {desc}"),
+                parameters: schema,
+            });
+        }
+    }
+    tools
+}
+
+fn format_mcp_call_result(res: &Value) -> String {
+    if let Some(content) = res.get("content").and_then(|v| v.as_array()) {
+        let mut texts = Vec::new();
+        for item in content {
+            if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                texts.push(t.to_string());
+            } else {
+                texts.push(item.to_string());
+            }
+        }
+        return texts.join("\n");
+    }
+    res.to_string()
 }
 
 impl McpManager {
     pub fn new() -> Self {
         Self {
-            conns: Mutex::new(HashMap::new()),
+            stdio_conns: Mutex::new(HashMap::new()),
+            http_conns: Mutex::new(HashMap::new()),
             configs: Mutex::new(HashMap::new()),
         }
     }
 
-    pub async fn sync_servers(&self, servers: &[McpServerConfig]) -> Vec<LlmToolDef> {
+    pub async fn sync_servers(
+        &self,
+        servers: &[McpServerConfig],
+        http: &reqwest::Client,
+    ) -> Vec<LlmToolDef> {
         let mut cfg_map = self.configs.lock().await;
         cfg_map.clear();
         for s in servers {
@@ -42,15 +104,21 @@ impl McpManager {
         drop(cfg_map);
 
         let mut all_tools = Vec::new();
-        let mut conns = self.conns.lock().await;
 
-        // Drop removed/disabled servers
-        conns.retain(|id, _| active_list.iter().any(|s| &s.id == id));
-
-        for srv in active_list {
-            if srv.transport.eq_ignore_ascii_case("stdio") && !srv.command.trim().is_empty() {
+        // Sync stdio servers
+        {
+            let mut conns = self.stdio_conns.lock().await;
+            conns.retain(|id, _| {
+                active_list
+                    .iter()
+                    .any(|s| &s.id == id && s.transport.eq_ignore_ascii_case("stdio"))
+            });
+            for srv in active_list
+                .iter()
+                .filter(|s| s.transport.eq_ignore_ascii_case("stdio") && !s.command.trim().is_empty())
+            {
                 if !conns.contains_key(&srv.id) {
-                    if let Ok(conn) = Self::connect_stdio(&srv).await {
+                    if let Ok(conn) = Self::connect_stdio(srv).await {
                         conns.insert(srv.id.clone(), conn);
                     }
                 }
@@ -59,7 +127,133 @@ impl McpManager {
                 }
             }
         }
+
+        // Sync HTTP / Streamable SSE servers
+        {
+            let mut hconns = self.http_conns.lock().await;
+            hconns.retain(|id, _| {
+                active_list
+                    .iter()
+                    .any(|s| &s.id == id && !s.transport.eq_ignore_ascii_case("stdio"))
+            });
+            for srv in active_list
+                .iter()
+                .filter(|s| !s.transport.eq_ignore_ascii_case("stdio") && !s.url.trim().is_empty())
+            {
+                if !hconns.contains_key(&srv.id) {
+                    if let Ok(conn) = Self::connect_http(srv, http).await {
+                        hconns.insert(srv.id.clone(), conn);
+                    }
+                }
+                if let Some(conn) = hconns.get(&srv.id) {
+                    all_tools.extend(conn.tools.clone());
+                }
+            }
+        }
+
         all_tools
+    }
+
+    async fn connect_http(
+        srv: &McpServerConfig,
+        http: &reqwest::Client,
+    ) -> Result<McpHttpConn, String> {
+        let mut conn = McpHttpConn {
+            url: srv.url.trim().to_string(),
+            headers: srv.headers.clone(),
+            session_id: None,
+            next_id: AtomicU64::new(1),
+            tools: Vec::new(),
+        };
+
+        let _ = Self::http_rpc_call(
+            &mut conn,
+            http,
+            "initialize",
+            json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "hq-agent", "version": env!("CARGO_PKG_VERSION") }
+            }),
+            15,
+        )
+        .await?;
+
+        if let Ok(list_res) =
+            Self::http_rpc_call(&mut conn, http, "tools/list", json!({}), 15).await
+        {
+            conn.tools = parse_mcp_tools(&srv.id, &list_res);
+        }
+        Ok(conn)
+    }
+
+    async fn http_rpc_call(
+        conn: &mut McpHttpConn,
+        http: &reqwest::Client,
+        method: &str,
+        params: Value,
+        timeout_secs: u64,
+    ) -> Result<Value, String> {
+        let id = conn.next_id.fetch_add(1, Ordering::SeqCst);
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params
+        });
+        let mut req = http
+            .post(&conn.url)
+            .header("Accept", "application/json, text/event-stream")
+            .json(&payload);
+        if let Some(sid) = &conn.session_id {
+            req = req.header("Mcp-Session-Id", sid);
+        }
+        for (k, v) in &conn.headers {
+            if !k.trim().is_empty() {
+                req = req.header(k.trim(), v.trim());
+            }
+        }
+        let resp = req
+            .timeout(Duration::from_secs(timeout_secs))
+            .send()
+            .await
+            .map_err(|e| format!("MCP HTTP request failed: {e}"))?;
+        if let Some(sid) = resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+        {
+            if !sid.trim().is_empty() {
+                conn.session_id = Some(sid.trim().to_string());
+            }
+        }
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!("MCP HTTP {status}: {}", &body[..body.len().min(300)]));
+        }
+
+        // Parse either plain JSON or SSE `data: {...}` lines
+        let trimmed = body.trim();
+        let parsed: Value = if trimmed.starts_with('{') {
+            serde_json::from_str(trimmed).map_err(|e| format!("Invalid MCP JSON: {e}"))?
+        } else {
+            let mut found = None;
+            for line in trimmed.lines() {
+                if let Some(d) = line.trim().strip_prefix("data:") {
+                    if let Ok(v) = serde_json::from_str::<Value>(d.trim()) {
+                        if v.get("id").and_then(|x| x.as_u64()) == Some(id) || v.get("result").is_some() {
+                            found = Some(v);
+                        }
+                    }
+                }
+            }
+            found.ok_or_else(|| "MCP HTTP SSE returned no JSON-RPC response".to_string())?
+        };
+        if let Some(err) = parsed.get("error") {
+            return Err(format!("MCP error: {err}"));
+        }
+        Ok(parsed.get("result").cloned().unwrap_or(Value::Null))
     }
 
     async fn connect_stdio(srv: &McpServerConfig) -> Result<McpStdioConn, String> {
@@ -106,32 +300,7 @@ impl McpManager {
         let _ = Self::rpc_notify(&mut conn, "notifications/initialized", json!({})).await;
 
         if let Ok(list_res) = Self::rpc_call(&mut conn, "tools/list", json!({}), 10).await {
-            if let Some(arr) = list_res.get("tools").and_then(|v| v.as_array()) {
-                for item in arr {
-                    let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
-                        continue;
-                    };
-                    let desc = item
-                        .get("description")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("MCP tool")
-                        .to_string();
-                    let schema = item
-                        .get("inputSchema")
-                        .cloned()
-                        .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
-                    let safe_id = srv
-                        .id
-                        .chars()
-                        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                        .collect::<String>();
-                    conn.tools.push(LlmToolDef {
-                        name: format!("mcp__{safe_id}__{name}"),
-                        description: format!("[MCP:{}] {desc}", srv.id),
-                        parameters: schema,
-                    });
-                }
-            }
+            conn.tools = parse_mcp_tools(&srv.id, &list_res);
         }
         Ok(conn)
     }
@@ -204,7 +373,12 @@ impl McpManager {
             .map_err(|_| format!("MCP call '{method}' timed out"))?
     }
 
-    pub async fn call_tool(&self, namespaced: &str, arguments: Value) -> Result<String, String> {
+    pub async fn call_tool(
+        &self,
+        namespaced: &str,
+        arguments: Value,
+        http: &reqwest::Client,
+    ) -> Result<String, String> {
         let rest = namespaced
             .strip_prefix("mcp__")
             .ok_or_else(|| "Not an MCP tool".to_string())?;
@@ -212,44 +386,47 @@ impl McpManager {
             .split_once("__")
             .ok_or_else(|| "Malformed MCP tool name".to_string())?;
 
-        let mut conns = self.conns.lock().await;
-        let matched_key = conns
-            .keys()
-            .find(|k| {
-                k.chars()
-                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                    .collect::<String>()
-                    == safe_srv
-            })
-            .cloned()
-            .ok_or_else(|| format!("MCP server '{safe_srv}' is not connected"))?;
-
-        let conn = conns
-            .get_mut(&matched_key)
-            .ok_or_else(|| "MCP server missing".to_string())?;
-
-        let res = Self::rpc_call(
-            conn,
-            "tools/call",
-            json!({
-                "name": tool_name,
-                "arguments": arguments
-            }),
-            60,
-        )
-        .await?;
-
-        if let Some(content) = res.get("content").and_then(|v| v.as_array()) {
-            let mut texts = Vec::new();
-            for item in content {
-                if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
-                    texts.push(t.to_string());
-                } else {
-                    texts.push(item.to_string());
+        // Check stdio first
+        {
+            let mut conns = self.stdio_conns.lock().await;
+            if let Some(key) = conns.keys().find(|k| safe_srv_ident(k) == safe_srv).cloned() {
+                if let Some(conn) = conns.get_mut(&key) {
+                    let res = Self::rpc_call(
+                        conn,
+                        "tools/call",
+                        json!({
+                            "name": tool_name,
+                            "arguments": arguments
+                        }),
+                        60,
+                    )
+                    .await?;
+                    return Ok(format_mcp_call_result(&res));
                 }
             }
-            return Ok(texts.join("\n"));
         }
-        Ok(res.to_string())
+
+        // Check HTTP/SSE servers
+        {
+            let mut hconns = self.http_conns.lock().await;
+            if let Some(key) = hconns.keys().find(|k| safe_srv_ident(k) == safe_srv).cloned() {
+                if let Some(conn) = hconns.get_mut(&key) {
+                    let res = Self::http_rpc_call(
+                        conn,
+                        http,
+                        "tools/call",
+                        json!({
+                            "name": tool_name,
+                            "arguments": arguments
+                        }),
+                        60,
+                    )
+                    .await?;
+                    return Ok(format_mcp_call_result(&res));
+                }
+            }
+        }
+
+        Err(format!("MCP server '{safe_srv}' is not connected"))
     }
 }

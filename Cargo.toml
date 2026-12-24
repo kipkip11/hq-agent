@@ -1,8 +1,8 @@
 [package]
 name = "hq-agent"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2021"
-description = "Ultra-lightweight pure-Rust autonomous AI Agent (ACP v1, multi-provider Custom API, native tools, MCP client, SQLite memory)"
+description = "Ultra-lightweight pure-Rust autonomous AI Agent v2.0 (ACP v1, Custom API, Desktop Control, Self-Learning Skills, Dynamic Plugins, MCP stdio/HTTP, Cron & Subagents)"
 license = "MIT"
 
 [[bin]]

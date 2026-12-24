@@ -1,6 +1,12 @@
+use crate::desktop;
 use crate::mcp::McpManager;
+use crate::plugins;
+use crate::process_mgr::ProcessManager;
 use crate::providers::{LlmImageAttachment, LlmToolDef};
+use crate::scheduler;
+use crate::skills;
 use crate::storage::Storage;
+use crate::subagent;
 use base64::Engine;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -92,6 +98,49 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
             }),
         },
         LlmToolDef {
+            name: "process_manage".to_string(),
+            description: "Manage long-running background processes/dev servers: start, list, logs, send_input, stop.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["start", "list", "logs", "send_input", "stop"] },
+                    "command": { "type": "string", "description": "Shell command (for start)" },
+                    "cwd": { "type": "string", "description": "Working directory (for start)" },
+                    "id": { "type": "string", "description": "Process ID (for logs, send_input, stop)" },
+                    "input": { "type": "string", "description": "Text to send to stdin (for send_input)" },
+                    "tail": { "type": "integer", "description": "Number of recent log lines (default 80)" }
+                },
+                "required": ["action"]
+            }),
+        },
+        LlmToolDef {
+            name: "desktop_control".to_string(),
+            description: "Control desktop OS GUI & capture screenshots (fed directly into Vision): status, screenshot, snapshot, click, type, press, open_app, list_windows, clipboard_read.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["status", "screenshot", "snapshot", "click", "type", "press", "open_app", "list_windows", "clipboard_read"] },
+                    "app": { "type": "string", "description": "Application name (for snapshot or open_app)" },
+                    "ref": { "type": "string", "description": "Accessibility ref (e.g. @snap:e5 for click/type)" },
+                    "text": { "type": "string", "description": "Text to type (for type)" },
+                    "key": { "type": "string", "description": "Key name to press (for press)" }
+                },
+                "required": ["action"]
+            }),
+        },
+        LlmToolDef {
+            name: "web_search".to_string(),
+            description: "Search the web, GitHub, Reddit, or YouTube (uses agent-reach if installed, or pure-Rust web search fallback).".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Search query" },
+                    "channel": { "type": "string", "description": "Optional channel: web, github, youtube, reddit (default web)" }
+                },
+                "required": ["query"]
+            }),
+        },
+        LlmToolDef {
             name: "web_fetch".to_string(),
             description: "Fetch readable text content from an HTTP/HTTPS URL.".to_string(),
             parameters: json!({
@@ -115,39 +164,115 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
         },
         LlmToolDef {
             name: "memory_write".to_string(),
-            description: "Save or update a persistent long-term memory fact by key.".to_string(),
+            description: "Save or update a persistent long-term memory fact by key (automatically recalled in future sessions).".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "key": { "type": "string", "description": "Unique memory key (e.g. 'project.deploy_url')" },
-                    "value": { "type": "string", "description": "Fact/value to remember" }
+                    "key": { "type": "string", "description": "Unique memory key (e.g. 'user.preference.style')" },
+                    "value": { "type": "string", "description": "Fact, lesson learned, or rule to remember" }
                 },
                 "required": ["key", "value"]
             }),
         },
         LlmToolDef {
-            name: "list_skills".to_string(),
-            description: "List installed local agent skills (~/.agents/skills) or read a specific skill's SKILL.md.".to_string(),
+            name: "session_search".to_string(),
+            description: "Search past HQ Agent conversation history across all SQLite sessions to recall prior solutions and context.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string", "description": "Optional skill directory name to read its SKILL.md" }
-                }
+                    "query": { "type": "string", "description": "Keyword or phrase to search in past conversations" },
+                    "limit": { "type": "integer", "description": "Max hits (default 15)" }
+                },
+                "required": ["query"]
+            }),
+        },
+        LlmToolDef {
+            name: "skill_manager".to_string(),
+            description: "Self-learning Skill Studio across hq_skills, ~/.agents/skills, and ~/.hermes/skills (450+ skills): list, search, read, create, edit, delete, install_github, read_soul, write_soul.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "search", "read", "create", "edit", "delete", "install_github", "read_soul", "write_soul"] },
+                    "name": { "type": "string", "description": "Skill slug/name" },
+                    "query": { "type": "string", "description": "Search keyword (for search)" },
+                    "source": { "type": "string", "description": "Optional filter: hq, agents, hermes (for list)" },
+                    "description": { "type": "string", "description": "Short skill description (for create/edit)" },
+                    "content": { "type": "string", "description": "Full Markdown SKILL.md instructions (or SOUL.md text)" },
+                    "url": { "type": "string", "description": "GitHub repo or raw SKILL.md URL (for install_github)" }
+                },
+                "required": ["action"]
+            }),
+        },
+        LlmToolDef {
+            name: "plugin_manager".to_string(),
+            description: "Dynamic HQ Plugin Engine (~/.agent-command/hq_plugins): list, read, create, edit, enable, disable, delete. Newly created plugins hot-reload immediately as callable plugin__<id>__<tool> tools in the same turn!".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "read", "create", "edit", "enable", "disable", "delete"] },
+                    "id": { "type": "string", "description": "Plugin ID slug (e.g. 'weather-api')" },
+                    "name": { "type": "string", "description": "Human-friendly plugin name" },
+                    "description": { "type": "string", "description": "What this plugin does" },
+                    "tools": { "type": "array", "description": "List of tool specs ({name, description, parameters, kind: 'command'|'http', command, args, url, method, headers})" },
+                    "script_name": { "type": "string", "description": "Optional companion script filename (e.g. 'run.py' or 'tool.sh')" },
+                    "script_content": { "type": "string", "description": "Source code for the companion script" },
+                    "enabled": { "type": "boolean" }
+                },
+                "required": ["action"]
+            }),
+        },
+        LlmToolDef {
+            name: "schedule_task".to_string(),
+            description: "Manage persistent background scheduled tasks (cron/timer stored in SQLite, executed automatically 24/7): list, create, enable, disable, delete.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "create", "enable", "disable", "delete"] },
+                    "id": { "type": "string", "description": "Schedule ID" },
+                    "name": { "type": "string", "description": "Human name for the schedule" },
+                    "prompt": { "type": "string", "description": "Instruction HQ Agent should execute when triggered" },
+                    "interval_secs": { "type": "integer", "description": "Repeat interval in seconds (min 60, default 3600)" },
+                    "one_shot": { "type": "boolean", "description": "Run once then auto-disable (default false)" },
+                    "cwd": { "type": "string", "description": "Working directory for execution" }
+                },
+                "required": ["action"]
+            }),
+        },
+        LlmToolDef {
+            name: "delegate_task".to_string(),
+            description: "Delegate a self-contained subtask to an internal lightweight Rust subagent and receive its focused report.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "task": { "type": "string", "description": "Clear task description for the subagent" },
+                    "context": { "type": "string", "description": "Optional background context" },
+                    "cwd": { "type": "string", "description": "Optional working directory" },
+                    "max_turns": { "type": "integer", "description": "Max tool steps for subagent (1..15, default 8)" }
+                },
+                "required": ["task"]
             }),
         },
     ]
 }
 
 pub fn tool_needs_permission(tool_name: &str) -> bool {
-    matches!(tool_name, "run_command" | "write_file" | "edit_file")
+    matches!(
+        tool_name,
+        "run_command"
+            | "write_file"
+            | "edit_file"
+            | "process_manage"
+            | "desktop_control"
+            | "plugin_manager"
+    ) || tool_name.starts_with("plugin__")
 }
 
 pub fn tool_kind(tool_name: &str) -> &'static str {
     match tool_name {
-        "read_file" | "list_dir" | "search_files" | "memory_read" | "list_skills" => "read",
-        "write_file" | "edit_file" | "memory_write" => "edit",
-        "run_command" => "execute",
-        "web_fetch" => "fetch",
+        "read_file" | "list_dir" | "search_files" | "memory_read" | "session_search" => "read",
+        "write_file" | "edit_file" | "memory_write" | "skill_manager" | "plugin_manager" => "edit",
+        "run_command" | "process_manage" | "desktop_control" | "schedule_task" | "delegate_task" => "execute",
+        "web_fetch" | "web_search" => "fetch",
         _ => "other",
     }
 }
@@ -181,6 +306,44 @@ pub fn tool_display_title(tool_name: &str, args: &Value) -> String {
         "web_fetch" => {
             let u = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
             format!("Fetch: {}", truncate_chars(u, 60))
+        }
+        "web_search" => {
+            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            format!("Web Search: {}", truncate_chars(q, 54))
+        }
+        "desktop_control" => {
+            let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("status");
+            format!("Desktop: {act}")
+        }
+        "skill_manager" => {
+            let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
+            let nm = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            if nm.is_empty() {
+                format!("Skill: {act}")
+            } else {
+                format!("Skill {act}: {nm}")
+            }
+        }
+        "plugin_manager" => {
+            let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if id.is_empty() {
+                format!("Plugin: {act}")
+            } else {
+                format!("Plugin {act}: {id}")
+            }
+        }
+        "process_manage" => {
+            let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
+            format!("Process: {act}")
+        }
+        "schedule_task" => {
+            let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
+            format!("Schedule: {act}")
+        }
+        "delegate_task" => {
+            let t = args.get("task").and_then(|v| v.as_str()).unwrap_or("");
+            format!("Subagent: {}", truncate_chars(t, 56))
         }
         _ => tool_name.to_string(),
     }
@@ -239,9 +402,14 @@ pub async fn execute_tool(
     storage: &Storage,
     http: &reqwest::Client,
     mcp: &McpManager,
+    procs: &ProcessManager,
 ) -> Result<String, String> {
     if name.starts_with("mcp__") {
-        let out = mcp.call_tool(name, args.clone()).await?;
+        let out = mcp.call_tool(name, args.clone(), http).await?;
+        return Ok(truncate_chars(&out, MAX_TOOL_OUTPUT_CHARS));
+    }
+    if name.starts_with("plugin__") {
+        let out = plugins::execute_plugin_tool(name, args, cwd, http).await?;
         return Ok(truncate_chars(&out, MAX_TOOL_OUTPUT_CHARS));
     }
 
@@ -252,10 +420,17 @@ pub async fn execute_tool(
         "list_dir" => exec_list_dir(args, cwd),
         "search_files" => exec_search_files(args, cwd),
         "run_command" => exec_run_command(args, cwd).await,
+        "process_manage" => procs.exec_tool(args, cwd).await,
+        "desktop_control" => desktop::exec_desktop_control(args).await,
+        "web_search" => desktop::exec_web_search(args, http).await,
         "web_fetch" => exec_web_fetch(args, http).await,
         "memory_read" => exec_memory_read(args, storage),
         "memory_write" => exec_memory_write(args, storage),
-        "list_skills" => exec_list_skills(args, cwd),
+        "session_search" => exec_session_search(args, storage),
+        "skill_manager" | "list_skills" => skills::exec_skill_manager(args, http).await,
+        "plugin_manager" => plugins::exec_plugin_manager(args),
+        "schedule_task" => scheduler::exec_schedule_task(args, cwd, storage),
+        "delegate_task" => Box::pin(subagent::run_subagent_task(args, cwd, storage, http, mcp, procs)).await,
         _ => Err(format!("Unknown tool: {name}")),
     }?;
     Ok(truncate_chars(&raw_out, MAX_TOOL_OUTPUT_CHARS))
@@ -418,7 +593,8 @@ fn exec_search_files(args: &Value, cwd: &str) -> Result<String, String> {
         .map(|n| n.clamp(1, 200) as usize)
         .unwrap_or(60);
 
-    let re = Regex::new(pattern).or_else(|_| Regex::new(&regex::escape(pattern)))
+    let re = Regex::new(pattern)
+        .or_else(|_| Regex::new(&regex::escape(pattern)))
         .map_err(|e| format!("Invalid regex: {e}"))?;
     let root = resolve_path(cwd, raw_path);
 
@@ -454,7 +630,11 @@ fn exec_search_files(args: &Value, cwd: &str) -> Result<String, String> {
             .to_string();
         for (idx, line) in content.lines().enumerate() {
             if re.is_match(line) {
-                hits.push(format!("{rel}:{}: {}", idx + 1, truncate_chars(line.trim(), 160)));
+                hits.push(format!(
+                    "{rel}:{}: {}",
+                    idx + 1,
+                    truncate_chars(line.trim(), 160)
+                ));
                 if hits.len() >= max_results {
                     hits.push(format!("… (reached max_results={max_results})"));
                     return Ok(hits.join("\n"));
@@ -464,7 +644,11 @@ fn exec_search_files(args: &Value, cwd: &str) -> Result<String, String> {
     }
 
     if hits.is_empty() {
-        return Ok(format!("No matches found for '{}' in {}", pattern, root.display()));
+        return Ok(format!(
+            "No matches found for '{}' in {}",
+            pattern,
+            root.display()
+        ));
     }
     Ok(hits.join("\n"))
 }
@@ -573,7 +757,8 @@ async fn exec_web_fetch(args: &Value, http: &reqwest::Client) -> Result<String, 
 }
 
 fn strip_html(html: &str) -> String {
-    let script_re = Regex::new(r"(?is)<(script|style|noscript)[^>]*>.*?</(script|style|noscript)>").ok();
+    let script_re =
+        Regex::new(r"(?is)<(script|style|noscript)[^>]*>.*?</(script|style|noscript)>").ok();
     let tag_re = Regex::new(r"(?s)<[^>]+>").ok();
     let ws_re = Regex::new(r"[ \t\r\f\v]+").ok();
     let nl_re = Regex::new(r"\n{3,}").ok();
@@ -608,7 +793,10 @@ fn exec_memory_read(args: &Value, storage: &Storage) -> Result<String, String> {
 }
 
 fn exec_memory_write(args: &Value, storage: &Storage) -> Result<String, String> {
-    let key = args.get("key").and_then(|v| v.as_str()).ok_or("Missing 'key'")?;
+    let key = args
+        .get("key")
+        .and_then(|v| v.as_str())
+        .ok_or("Missing 'key'")?;
     let value = args
         .get("value")
         .and_then(|v| v.as_str())
@@ -617,59 +805,65 @@ fn exec_memory_write(args: &Value, storage: &Storage) -> Result<String, String> 
     Ok(format!("Saved memory key '{key}'."))
 }
 
-fn exec_list_skills(args: &Value, cwd: &str) -> Result<String, String> {
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    let skills_root = home.join(".agents").join("skills");
-    if let Some(name) = args
-        .get("name")
+fn exec_session_search(args: &Value, storage: &Storage) -> Result<String, String> {
+    let query = args
+        .get("query")
         .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let p = skills_root.join(name).join("SKILL.md");
-        if p.is_file() {
-            let content = fs::read_to_string(&p).map_err(|e| e.to_string())?;
-            return Ok(truncate_chars(&content, 16_000));
-        }
-        return Err(format!("Skill '{name}' not found at {}", p.display()));
+        .ok_or("Missing 'query'")?;
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .map(|n| n.clamp(1, 50) as usize)
+        .unwrap_or(15);
+    let hits = storage.search_sessions(query, limit)?;
+    if hits.is_empty() {
+        return Ok(format!("No prior conversation messages matched '{query}'."));
     }
-
-    let mut out = Vec::new();
-    let agents_md = PathBuf::from(cwd).join("AGENTS.md");
-    if agents_md.is_file() {
-        out.push(format!("Workspace AGENTS.md: {}", agents_md.display()));
+    let mut out = format!("Found {} match(es) across past sessions:\n", hits.len());
+    for (sid, title, role, content, ts) in hits {
+        out.push_str(&format!(
+            "- [{} | {} | {} | {}]: {}\n",
+            sid,
+            if title.is_empty() { "Untitled" } else { &title },
+            role,
+            ts,
+            truncate_chars(content.trim(), 220)
+        ));
     }
-    if skills_root.is_dir() {
-        if let Ok(entries) = fs::read_dir(&skills_root) {
-            let mut names: Vec<String> = entries
-                .flatten()
-                .filter(|e| e.path().join("SKILL.md").is_file())
-                .map(|e| e.file_name().to_string_lossy().to_string())
-                .collect();
-            names.sort();
-            for n in names {
-                out.push(format!("- {n}"));
-            }
-        }
-    }
-    if out.is_empty() {
-        return Ok("No local skills found in ~/.agents/skills.".to_string());
-    }
-    Ok(out.join("\n"))
+    Ok(out)
 }
 
-pub fn build_workspace_context(cwd: &str, load_skills: bool) -> String {
+pub fn build_workspace_context(cwd: &str, load_skills: bool, storage: &Storage) -> String {
     let mut ctx = format!(
         "Môi trường thực thi:\n- OS: {} ({})\n- Workspace CWD: {}\n",
         std::env::consts::OS,
         std::env::consts::ARCH,
         cwd
     );
+
+    // Inject persistent SOUL.md (self-learning personality, preferences, learned rules)
+    let soul = skills::read_soul_md();
+    if !soul.trim().is_empty() {
+        ctx.push_str("\n[HQ Agent SOUL.md — Quy tắc & Bản sắc tự học]\n");
+        ctx.push_str(&truncate_chars(soul.trim(), 3000));
+        ctx.push('\n');
+    }
+
+    // Auto-inject top long-term memories so HQ Agent remembers facts across sessions without asking
+    if let Ok(mems) = storage.memory_read(None) {
+        if !mems.is_empty() {
+            ctx.push_str("\n[Bộ nhớ dài hạn (SQLite Memory)]\n");
+            for (k, v, _) in mems.into_iter().take(20) {
+                ctx.push_str(&format!("- {k}: {}\n", truncate_chars(&v, 220)));
+            }
+        }
+    }
+
     if load_skills {
         let agents_md = PathBuf::from(cwd).join("AGENTS.md");
         if agents_md.is_file() {
             if let Ok(text) = fs::read_to_string(&agents_md) {
-                let snippet = truncate_chars(text.trim(), 4000);
+                let snippet = truncate_chars(text.trim(), 3500);
                 if !snippet.is_empty() {
                     ctx.push_str("\n[Workspace AGENTS.md]\n");
                     ctx.push_str(&snippet);
@@ -677,23 +871,49 @@ pub fn build_workspace_context(cwd: &str, load_skills: bool) -> String {
                 }
             }
         }
+        let all_skills = skills::discover_all_skills();
+        let hq_skills: Vec<_> = all_skills.iter().filter(|s| s.source == "hq").collect();
+        ctx.push_str(&format!(
+            "\n[Kho Skill khả dụng: {} skill tổng cộng (hq={}, agents={}, hermes={}) — dùng tool `skill_manager(action='search'|'read'|'create')` để dùng hoặc tự tạo skill mới]\n",
+            all_skills.len(),
+            hq_skills.len(),
+            all_skills.iter().filter(|s| s.source == "agents").count(),
+            all_skills.iter().filter(|s| s.source == "hermes").count(),
+        ));
+        for s in hq_skills.into_iter().take(15) {
+            ctx.push_str(&format!("  * [hq] {}: {}\n", s.name, truncate_chars(&s.description, 100)));
+        }
     }
+
+    let plugs = plugins::load_all_plugins();
+    let enabled_plugs: Vec<_> = plugs.iter().filter(|(_, m)| m.enabled).collect();
+    if !enabled_plugs.is_empty() {
+        ctx.push_str(&format!(
+            "\n[HQ Plugins đang bật: {} — dùng `plugin_manager` để tạo/nạp nóng plugin mới]\n",
+            enabled_plugs.len()
+        ));
+        for (_, m) in enabled_plugs.into_iter().take(12) {
+            ctx.push_str(&format!("  * {}: {}\n", m.id, truncate_chars(&m.description, 100)));
+        }
+    }
+
     ctx
 }
 
-/// Detect local image file paths embedded by Gateway attachment prompts and encode them for Vision APIs.
-pub fn extract_attached_images(prompt: &str) -> Vec<LlmImageAttachment> {
+/// Detect local image file paths (from Gateway attachments OR `[HQ_VISION_IMAGE:...]` desktop screenshots)
+/// and encode them as base64 for Vision models.
+pub fn extract_attached_images(text: &str) -> Vec<LlmImageAttachment> {
     let mut images = Vec::new();
     let re = Regex::new(r"((?:/|[A-Za-z]:\\)[^\s\r\n\)\]]+\.(?:png|jpg|jpeg|webp|gif))").ok();
     let Some(re) = re else {
         return images;
     };
     let mut seen = Vec::new();
-    for cap in re.captures_iter(prompt) {
+    for cap in re.captures_iter(text) {
         if images.len() >= 4 {
             break;
         }
-        let raw_path = cap[1].trim_end_matches(|c| matches!(c, '.' | ',' | ';' | ':' | '"' | '\''));
+        let raw_path = cap[1].trim_end_matches(|c| matches!(c, '.' | ',' | ';' | ':' | '"' | '\'' | ']'));
         if seen.iter().any(|s| s == raw_path) {
             continue;
         }

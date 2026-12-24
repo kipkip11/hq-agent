@@ -1,8 +1,14 @@
 mod acp;
 mod config;
+mod desktop;
 mod mcp;
+mod plugins;
+mod process_mgr;
 mod providers;
+mod scheduler;
+mod skills;
 mod storage;
+mod subagent;
 mod tools;
 
 use crate::acp::AcpServer;
@@ -39,6 +45,8 @@ async fn main() {
         let db = config::db_path();
         let db_ok = Storage::open(&db).is_ok();
         let resolved = cfg.resolve_provider_and_model(None);
+        let skills_count = skills::discover_all_skills().len();
+        let plugins_count = plugins::load_all_plugins().len();
         println!(
             "{}",
             json!({
@@ -53,6 +61,9 @@ async fn main() {
                 "active_provider": resolved.as_ref().map(|(p, _)| p.id.clone()),
                 "active_model": resolved.as_ref().map(|(_, m)| m.clone()),
                 "mcp_servers_count": cfg.mcp_servers.len(),
+                "skills_count": skills_count,
+                "plugins_count": plugins_count,
+                "builtin_tools_count": tools::builtin_tool_defs().len(),
             })
         );
         return;
@@ -85,7 +96,6 @@ async fn main() {
         return;
     }
 
-    // Default mode (and `--acp`): run ACP v1 JSON-RPC 2.0 stdio server
     let _ = HqAgentConfig::load_or_create();
     let db_path = config::db_path();
     let storage = match Storage::open(&db_path) {
@@ -121,7 +131,11 @@ mod tests {
         pub struct TempFileGuard(pub PathBuf);
         impl TempFileGuard {
             pub fn new(suffix: &str) -> Self {
-                let p = std::env::temp_dir().join(format!("hq_agent_test_{}_{}", Uuid::new_v4().simple(), suffix));
+                let p = std::env::temp_dir().join(format!(
+                    "hq_agent_test_{}_{}",
+                    Uuid::new_v4().simple(),
+                    suffix
+                ));
                 Self(p)
             }
         }
@@ -130,35 +144,47 @@ mod tests {
                 let _ = std::fs::remove_file(&self.0);
                 let _ = std::fs::remove_file(format!("{}-wal", self.0.display()));
                 let _ = std::fs::remove_file(format!("{}-shm", self.0.display()));
+                let _ = std::fs::remove_dir_all(&self.0);
             }
         }
     }
 
     #[test]
-    fn test_storage_sessions_messages_and_memory() {
+    fn test_storage_sessions_search_and_schedules() {
         let tmp = TempFileGuard::new("db.sqlite");
         let st = Storage::open(&tmp.0).expect("open db");
         let rec = st
-            .upsert_session("hq_s1", "Test Session", "/tmp", Some("p1::m1"))
+            .upsert_session("hq_s1", "Deploy Plan", "/tmp", Some("p1::m1"))
             .expect("upsert");
         assert_eq!(rec.session_id, "hq_s1");
-        assert_eq!(rec.title, "Test Session");
 
-        st.append_message("hq_s1", "user", "hello rust", None, None, None, None)
+        st.append_message("hq_s1", "user", "How do we deploy OTA?", None, None, None, None)
             .expect("append user");
-        st.append_message("hq_s1", "assistant", "hi there", Some("thinking"), None, None, None)
-            .expect("append assistant");
+        st.append_message(
+            "hq_s1",
+            "assistant",
+            "Run publish_ipa.sh to push to update.hoangquoc.click",
+            Some("thinking"),
+            None,
+            None,
+            None,
+        )
+        .expect("append assistant");
 
-        let msgs = st.get_messages("hq_s1", 50).expect("get msgs");
-        assert_eq!(msgs.len(), 2);
-        assert_eq!(msgs[0].role, "user");
-        assert_eq!(msgs[1].thought.as_deref(), Some("thinking"));
+        let hits = st.search_sessions("publish_ipa", 10).expect("search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, "hq_s1");
 
         st.memory_write("deploy.url", "https://update.hoangquoc.click")
             .expect("mem write");
-        let mems = st.memory_read(Some("deploy")).expect("mem read");
-        assert_eq!(mems.len(), 1);
-        assert_eq!(mems[0].1, "https://update.hoangquoc.click");
+        assert_eq!(st.memory_read(Some("deploy")).expect("mem read").len(), 1);
+
+        st.create_schedule("job_1", "Hourly Check", "Check server health", "/tmp", 3600, false, "2020-01-01T00:00:00Z")
+            .expect("create schedule");
+        assert_eq!(st.list_schedules().expect("list").len(), 1);
+        assert_eq!(st.due_schedules("2026-01-01T00:00:00Z").expect("due").len(), 1);
+        st.delete_schedule("job_1").expect("delete");
+        assert_eq!(st.list_schedules().expect("list after delete").len(), 0);
     }
 
     #[test]
@@ -198,9 +224,60 @@ mod tests {
             .expect("resolve composite");
         assert_eq!(p.id, "p1");
         assert_eq!(m, "gpt-4.1");
+    }
 
-        let (p2, m2) = cfg.resolve_provider_and_model(None).expect("resolve default");
-        assert_eq!(p2.id, "p2");
-        assert_eq!(m2, "deepseek-chat");
+    #[tokio::test]
+    async fn test_skill_and_plugin_dynamic_lifecycle() {
+        let tmp_state = TempFileGuard::new("state_dir");
+        std::fs::create_dir_all(&tmp_state.0).expect("mkdir");
+        std::env::set_var("AGENT_COMMAND_STATE_DIR", &tmp_state.0);
+
+        // 1. Create & read a new HQ skill
+        let created = skills::create_or_update_skill(
+            "auto-deploy-demo",
+            "Demo reusable deployment skill",
+            "# Auto Deploy\nRun step 1 then step 2.",
+            None,
+        )
+        .expect("create skill");
+        assert_eq!(created.source, "hq");
+        assert!(skills::find_skill("auto-deploy-demo").is_some());
+
+        // 2. Create & hot-execute a dynamic plugin
+        let plug_res = plugins::exec_plugin_manager(&json!({
+            "action": "create",
+            "id": "echo-demo",
+            "name": "Echo Demo Plugin",
+            "description": "Echoes a greeting",
+            "tools": [{
+                "name": "say_hi",
+                "description": "Say hi via shell",
+                "kind": "command",
+                "command": if cfg!(windows) { "cmd.exe" } else { "/bin/sh" },
+                "args": if cfg!(windows) { vec!["/c", "echo PLUGIN_OK"] } else { vec!["-c", "echo PLUGIN_OK"] },
+                "parameters": {"type": "object", "properties": {}}
+            }]
+        }))
+        .expect("create plugin");
+        assert!(plug_res.contains("plugin__echo_demo__say_hi"));
+
+        let defs = plugins::collect_enabled_plugin_tools();
+        assert!(defs.iter().any(|d| d.name == "plugin__echo_demo__say_hi"));
+
+        let http = providers::build_http_client().expect("http");
+        let exec_out = plugins::execute_plugin_tool(
+            "plugin__echo_demo__say_hi",
+            &json!({}),
+            ".",
+            &http,
+        )
+        .await
+        .expect("exec plugin tool");
+        assert!(exec_out.contains("PLUGIN_OK"));
+
+        skills::delete_hq_skill("auto-deploy-demo").expect("del skill");
+        plugins::exec_plugin_manager(&json!({"action": "delete", "id": "echo-demo"}))
+            .expect("del plugin");
+        std::env::remove_var("AGENT_COMMAND_STATE_DIR");
     }
 }

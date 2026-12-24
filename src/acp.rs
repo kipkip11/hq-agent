@@ -1,8 +1,12 @@
 use crate::config::HqAgentConfig;
 use crate::mcp::McpManager;
-use crate::providers::{self, LlmMessage, LlmStreamEvent, LlmToolCall, LlmUsage};
+use crate::plugins;
+use crate::process_mgr::ProcessManager;
+use crate::providers::{self, LlmMessage, LlmStreamEvent, LlmToolCall, LlmToolDef, LlmUsage};
 use crate::storage::Storage;
+use crate::subagent;
 use crate::tools;
+use chrono::{Duration, Utc};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,6 +19,7 @@ pub struct AcpServer {
     storage: Arc<Storage>,
     http: reqwest::Client,
     mcp: Arc<McpManager>,
+    procs: Arc<ProcessManager>,
     stdout_tx: mpsc::UnboundedSender<String>,
     pending_client_reqs: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     next_server_req_id: Arc<AtomicU64>,
@@ -30,6 +35,7 @@ impl AcpServer {
             storage: Arc::new(storage),
             http,
             mcp: Arc::new(McpManager::new()),
+            procs: Arc::new(ProcessManager::new()),
             stdout_tx,
             pending_client_reqs: Arc::new(Mutex::new(HashMap::new())),
             next_server_req_id: Arc::new(AtomicU64::new(100_000)),
@@ -154,8 +160,72 @@ impl AcpServer {
         }
     }
 
+    fn spawn_background_scheduler(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let storage = Arc::clone(&self.storage);
+        let http = self.http.clone();
+        let mcp = Arc::clone(&self.mcp);
+        let procs = Arc::clone(&self.procs);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+            ticker.tick().await; // skip immediate first tick
+            loop {
+                ticker.tick().await;
+                let now_iso = Utc::now().to_rfc3339();
+                let due = match storage.due_schedules(&now_iso) {
+                    Ok(list) => list,
+                    Err(_) => continue,
+                };
+                for job in due {
+                    let next_run =
+                        (Utc::now() + Duration::seconds(job.interval_secs.max(60))).to_rfc3339();
+                    // Advance next_run immediately to avoid duplicate firing
+                    let _ = storage.record_schedule_run(
+                        &job.id,
+                        "running",
+                        "Executing scheduled job…",
+                        &next_run,
+                        job.one_shot,
+                    );
+                    let res = subagent::run_subagent_task(
+                        &json!({
+                            "task": job.prompt,
+                            "cwd": job.cwd,
+                            "max_turns": 8,
+                        }),
+                        &job.cwd,
+                        &storage,
+                        &http,
+                        &mcp,
+                        &procs,
+                    )
+                    .await;
+                    match res {
+                        Ok(out) => {
+                            let _ = storage.record_schedule_run(
+                                &job.id,
+                                "ok",
+                                &tools::truncate_chars(&out, 600),
+                                &next_run,
+                                job.one_shot,
+                            );
+                        }
+                        Err(err) => {
+                            let _ = storage.record_schedule_run(
+                                &job.id,
+                                "error",
+                                &tools::truncate_chars(&err, 400),
+                                &next_run,
+                                job.one_shot,
+                            );
+                        }
+                    }
+                }
+            }
+        })
+    }
+
     pub async fn run_stdio(self: Arc<Self>, mut stdout_rx: mpsc::UnboundedReceiver<String>) {
-        // Dedicated stdout writer task
+        let sched_handle = self.spawn_background_scheduler();
         let writer_handle = tokio::spawn(async move {
             let mut stdout = tokio::io::stdout();
             while let Some(line) = stdout_rx.recv().await {
@@ -186,7 +256,6 @@ impl AcpServer {
                         continue;
                     };
 
-                    // Response to our server->client request (e.g. session/request_permission)
                     if msg.get("method").is_none() && msg.get("id").is_some() {
                         if let Some(id_num) = msg.get("id").and_then(|v| v.as_u64()) {
                             let tx = self.pending_client_reqs.lock().await.remove(&id_num);
@@ -275,7 +344,10 @@ impl AcpServer {
                                     None
                                 };
                                 let _ = self.storage.upsert_session(&sid, "", &cwd, default_model);
-                                self.send_result(&id, build_session_models_payload(&sid, &cfg, default_model));
+                                self.send_result(
+                                    &id,
+                                    build_session_models_payload(&sid, &cfg, default_model),
+                                );
                             }
                         }
                         "session/resume" | "session/load" => {
@@ -307,7 +379,12 @@ impl AcpServer {
                                             cwd
                                         };
                                         self.storage
-                                            .upsert_session(&sid, "", &eff_cwd, Some(&cfg.active_model))
+                                            .upsert_session(
+                                                &sid,
+                                                "",
+                                                &eff_cwd,
+                                                Some(&cfg.active_model),
+                                            )
                                             .unwrap_or_else(|_| crate::storage::SessionRecord {
                                                 session_id: sid.clone(),
                                                 title: String::new(),
@@ -368,7 +445,11 @@ impl AcpServer {
                         }
                         _ => {
                             if let Some(id) = id {
-                                self.send_error(&id, -32601, &format!("Unsupported method: {method}"));
+                                self.send_error(
+                                    &id,
+                                    -32601,
+                                    &format!("Unsupported method: {method}"),
+                                );
                             }
                         }
                     }
@@ -377,6 +458,7 @@ impl AcpServer {
             }
         }
 
+        sched_handle.abort();
         drop(self.stdout_tx.clone());
         let _ = writer_handle.await;
     }
@@ -431,6 +513,16 @@ impl AcpServer {
         }
     }
 
+    async fn assemble_tools(&self, cfg: &HqAgentConfig) -> Vec<LlmToolDef> {
+        let mut all_tools = tools::builtin_tool_defs();
+        all_tools.extend(plugins::collect_enabled_plugin_tools());
+        if !cfg.mcp_servers.is_empty() {
+            let mcp_tools = self.mcp.sync_servers(&cfg.mcp_servers, &self.http).await;
+            all_tools.extend(mcp_tools);
+        }
+        all_tools
+    }
+
     async fn run_agent_loop(
         &self,
         session_id: &str,
@@ -457,7 +549,6 @@ impl AcpServer {
             rec.cwd.clone()
         };
 
-        // Update session title on first prompt
         if rec.title.trim().is_empty() {
             let clean_title = user_prompt
                 .lines()
@@ -488,22 +579,14 @@ impl AcpServer {
             ));
         }
 
-        // Save incoming user message
         self.storage
             .append_message(session_id, "user", user_prompt, None, None, None, None)?;
-
-        // Auto-compact older turns if stored history exceeds budget
         self.maybe_compact_session(session_id, cfg.compact_threshold_chars)?;
 
-        // Load tools (10 built-in + any configured MCP stdio servers)
-        let mut all_tools = tools::builtin_tool_defs();
-        if !cfg.mcp_servers.is_empty() {
-            let mcp_tools = self.mcp.sync_servers(&cfg.mcp_servers).await;
-            all_tools.extend(mcp_tools);
-        }
+        let mut all_tools = self.assemble_tools(&cfg).await;
 
         let refreshed_rec = self.storage.get_session(session_id)?.unwrap_or(rec);
-        let ws_ctx = tools::build_workspace_context(&cwd, cfg.load_workspace_skills);
+        let ws_ctx = tools::build_workspace_context(&cwd, cfg.load_workspace_skills, &self.storage);
         let mut full_system = format!("{}\n\n{}", cfg.system_prompt, ws_ctx);
         if !refreshed_rec.summary.trim().is_empty() {
             full_system.push_str("\n[Tóm tắt ngữ cảnh các lượt trước:]\n");
@@ -650,7 +733,9 @@ impl AcpServer {
                 return Ok(("end_turn".to_string(), total_usage));
             }
 
-            // Execute each tool call and feed results back to LLM
+            let mut plugins_mutated = false;
+            let mut pending_vision_images = Vec::new();
+
             for tc in &turn.tool_calls {
                 if *cancel_rx.borrow() {
                     return Ok(("cancelled".to_string(), total_usage));
@@ -691,10 +776,19 @@ impl AcpServer {
                         &self.storage,
                         &self.http,
                         &self.mcp,
+                        &self.procs,
                     )
                     .await
                     {
-                        Ok(out) => ("completed", out),
+                        Ok(out) => {
+                            if tc.name == "plugin_manager" {
+                                plugins_mutated = true;
+                            }
+                            if out.contains("[HQ_VISION_IMAGE:") {
+                                pending_vision_images.extend(tools::extract_attached_images(&out));
+                            }
+                            ("completed", out)
+                        }
                         Err(e) => ("failed", format!("Tool error: {e}")),
                     }
                 };
@@ -728,6 +822,23 @@ impl AcpServer {
                     tool_calls: Vec::new(),
                     tool_call_id: Some(tc.id.clone()),
                     tool_name: Some(tc.name.clone()),
+                });
+            }
+
+            // Hot-reload newly created/edited plugins immediately for the next step of the SAME turn!
+            if plugins_mutated {
+                all_tools = self.assemble_tools(&cfg).await;
+            }
+
+            // Feed captured desktop screenshot directly into the Vision LLM context
+            if !pending_vision_images.is_empty() {
+                messages.push(LlmMessage {
+                    role: "user".to_string(),
+                    content: "[Hệ thống] Đây là ảnh chụp màn hình desktop vừa thu được từ `desktop_control(screenshot)`. Hãy quan sát trực tiếp và tiếp tục tác vụ.".to_string(),
+                    images: pending_vision_images,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    tool_name: None,
                 });
             }
         }

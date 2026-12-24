@@ -29,6 +29,21 @@ pub struct StoredMessage {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduleRecord {
+    pub id: String,
+    pub name: String,
+    pub prompt: String,
+    pub cwd: String,
+    pub interval_secs: i64,
+    pub one_shot: bool,
+    pub enabled: bool,
+    pub next_run_at: String,
+    pub last_run_at: String,
+    pub last_status: String,
+    pub last_result: String,
+}
+
 pub struct Storage {
     conn: Mutex<Connection>,
 }
@@ -70,6 +85,19 @@ impl Storage {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL,
                 updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS schedules (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                cwd TEXT NOT NULL DEFAULT '',
+                interval_secs INTEGER NOT NULL DEFAULT 3600,
+                one_shot INTEGER NOT NULL DEFAULT 0,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                next_run_at TEXT NOT NULL,
+                last_run_at TEXT NOT NULL DEFAULT '',
+                last_status TEXT NOT NULL DEFAULT '',
+                last_result TEXT NOT NULL DEFAULT ''
             );",
         )
         .map_err(|e| format!("init schema failed: {e}"))?;
@@ -322,5 +350,120 @@ impl Storage {
                 .map_err(|e| e.to_string())?;
             Ok(rows.flatten().collect())
         }
+    }
+
+    pub fn search_sessions(&self, query: &str, limit: usize) -> Result<Vec<(String, String, String, String, String)>, String> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let pattern = format!("%{q}%");
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.session_id, COALESCE(s.title, ''), m.role, m.content, m.created_at
+                 FROM messages m
+                 LEFT JOIN sessions s ON s.session_id = m.session_id
+                 WHERE m.role IN ('user', 'assistant') AND m.content LIKE ?1
+                 ORDER BY m.id DESC
+                 LIMIT ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![pattern, limit as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn create_schedule(
+        &self,
+        id: &str,
+        name: &str,
+        prompt: &str,
+        cwd: &str,
+        interval_secs: i64,
+        one_shot: bool,
+        next_run_at: &str,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO schedules (id, name, prompt, cwd, interval_secs, one_shot, enabled, next_run_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)",
+            params![id, name, prompt, cwd, interval_secs, if one_shot { 1 } else { 0 }, next_run_at],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_schedules(&self) -> Result<Vec<ScheduleRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, prompt, cwd, interval_secs, one_shot, enabled, next_run_at, last_run_at, last_status, last_result
+                 FROM schedules ORDER BY next_run_at ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(ScheduleRecord {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    prompt: r.get(2)?,
+                    cwd: r.get(3)?,
+                    interval_secs: r.get(4)?,
+                    one_shot: r.get::<_, i64>(5)? != 0,
+                    enabled: r.get::<_, i64>(6)? != 0,
+                    next_run_at: r.get(7)?,
+                    last_run_at: r.get(8)?,
+                    last_status: r.get(9)?,
+                    last_result: r.get(10)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn due_schedules(&self, now_iso: &str) -> Result<Vec<ScheduleRecord>, String> {
+        let all = self.list_schedules()?;
+        Ok(all
+            .into_iter()
+            .filter(|j| j.enabled && !j.next_run_at.is_empty() && j.next_run_at.as_str() <= now_iso)
+            .collect())
+    }
+
+    pub fn record_schedule_run(
+        &self,
+        id: &str,
+        status: &str,
+        result_preview: &str,
+        next_run_at: &str,
+        disable: bool,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE schedules SET last_run_at = ?2, last_status = ?3, last_result = ?4, next_run_at = ?5, enabled = CASE WHEN ?6 = 1 THEN 0 ELSE enabled END WHERE id = ?1",
+            params![id, Utc::now().to_rfc3339(), status, result_preview, next_run_at, if disable { 1 } else { 0 }],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn set_schedule_enabled(&self, id: &str, enabled: bool) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE schedules SET enabled = ?2 WHERE id = ?1",
+            params![id, if enabled { 1 } else { 0 }],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn delete_schedule(&self, id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM schedules WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 }
