@@ -1,5 +1,6 @@
 use crate::bridge;
 use crate::browser::BrowserManager;
+use crate::checkpoint;
 use crate::config::HqAgentConfig;
 use crate::desktop;
 use crate::mcp::McpManager;
@@ -211,18 +212,34 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
         },
         LlmToolDef {
             name: "browser_control".to_string(),
-            description: "Control real Chrome/Edge browser via native Rust CDP WebSocket (zero Playwright bloat): open, navigate, snapshot_dom (numbered interactive elements), click, type, extract_text, eval_js, screenshot (fed directly to Vision), tabs, close.".to_string(),
+            description: "Control real Chrome/Edge browser via native Rust CDP WebSocket with persistent named login profiles (zero Playwright bloat): open, navigate, snapshot_dom, click, type, extract_text, eval_js, screenshot (fed directly to Vision), tabs, list_profiles, close.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["open", "navigate", "snapshot_dom", "click", "type", "extract_text", "eval_js", "screenshot", "tabs", "close"] },
+                    "action": { "type": "string", "enum": ["open", "navigate", "snapshot_dom", "click", "type", "extract_text", "eval_js", "screenshot", "tabs", "list_profiles", "close"] },
                     "url": { "type": "string", "description": "Target URL (for open/navigate)" },
+                    "profile": { "type": "string", "description": "Optional persistent browser profile name (e.g. 'default', 'work') to preserve cookies & logins across sessions" },
                     "index": { "type": "integer", "description": "Element index from snapshot_dom (for click/type)" },
                     "selector": { "type": "string", "description": "CSS selector (for click/type/extract_text)" },
                     "text": { "type": "string", "description": "Text to type into input (for type)" },
                     "submit": { "type": "boolean", "description": "Submit form / press Enter after typing" },
                     "expression": { "type": "string", "description": "JavaScript expression to evaluate (for eval_js)" },
                     "headed": { "type": "boolean", "description": "Show visible browser window instead of headless (default false)" }
+                },
+                "required": ["action"]
+            }),
+        },
+        LlmToolDef {
+            name: "checkpoint_manager".to_string(),
+            description: "Manage automatic & manual file checkpoints for safe rollback (write_file/edit_file auto-snapshot existing files before modifying): list, create, restore, delete.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "create", "restore", "delete"] },
+                    "id": { "type": "string", "description": "Checkpoint ID (for restore/delete)" },
+                    "path": { "type": "string", "description": "File path (for create or filter in list)" },
+                    "target_path": { "type": "string", "description": "Optional alternative restore destination path" },
+                    "reason": { "type": "string", "description": "Short label/reason for manual checkpoint" }
                 },
                 "required": ["action"]
             }),
@@ -243,18 +260,19 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
         },
         LlmToolDef {
             name: "media_generate".to_string(),
-            description: "Generate AI images (OpenAI-compatible /images/generations or fal.ai -> saved & returned to Vision), synthesize free Vietnamese/multilingual Neural TTS MP3 (edge_tts), or inspect images (PIL).".to_string(),
+            description: "Generate AI images (OpenAI-compatible /images/generations or fal.ai -> saved & returned to Vision), generate AI videos (fal.ai), synthesize free Vietnamese/multilingual Neural TTS audio (edge_tts with auto-retry + offline OS fallback), or inspect images (PIL).".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["generate_image", "tts", "image_info"] },
-                    "prompt": { "type": "string", "description": "Image generation prompt (for generate_image)" },
+                    "action": { "type": "string", "enum": ["generate_image", "generate_video", "tts", "image_info"] },
+                    "prompt": { "type": "string", "description": "Prompt for generate_image or generate_video" },
                     "provider": { "type": "string", "description": "Optional override: openai_compat or fal" },
-                    "model": { "type": "string", "description": "Optional image model (e.g. gpt-image-1, fal-ai/flux/schnell)" },
+                    "model": { "type": "string", "description": "Optional model (e.g. gpt-image-1, fal-ai/flux/schnell, fal-ai/wan/v2.1/text-to-video)" },
+                    "image_url": { "type": "string", "description": "Optional source image URL for image-to-video" },
                     "size": { "type": "string", "description": "Image size (default 1024x1024)" },
                     "text": { "type": "string", "description": "Text to speak (for tts)" },
                     "voice": { "type": "string", "description": "Edge Neural voice (default vi-VN-HoaiMyNeural)" },
-                    "output_path": { "type": "string", "description": "Optional output MP3 file path (for tts)" },
+                    "output_path": { "type": "string", "description": "Optional output file path (for tts/generate_video)" },
                     "path": { "type": "string", "description": "Local image path (for image_info)" }
                 },
                 "required": ["action"]
@@ -429,6 +447,10 @@ pub fn tool_display_title(tool_name: &str, args: &Value) -> String {
             let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
             format!("Process: {act}")
         }
+        "checkpoint_manager" => {
+            let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
+            format!("Checkpoint: {act}")
+        }
         "schedule_task" => {
             let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
             format!("Schedule: {act}")
@@ -530,7 +552,8 @@ pub async fn execute_tool(
         "memory_write" => exec_memory_write(args, storage),
         "session_search" => exec_session_search(args, storage),
         "skill_manager" | "list_skills" => skills::exec_skill_manager(args, http).await,
-        "plugin_manager" => plugins::exec_plugin_manager(args),
+        "plugin_manager" => plugins::exec_plugin_manager(args).await,
+        "checkpoint_manager" => checkpoint::exec_checkpoint_manager(args, cwd),
         "schedule_task" => scheduler::exec_schedule_task(args, cwd, storage),
         "delegate_task" => Box::pin(subagent::run_subagent_task(args, cwd, storage, http, mcp, procs, browser)).await,
         _ => Err(format!("Unknown tool: {name}")),
@@ -584,12 +607,17 @@ fn exec_write_file(args: &Value, cwd: &str) -> Result<String, String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Failed creating parent dir: {e}"))?;
     }
+    let cp_id = checkpoint::auto_snapshot_before_modify(&path, "auto:write_file");
     fs::write(&path, content).map_err(|e| format!("Failed writing '{}': {e}", path.display()))?;
+    let cp_note = cp_id
+        .map(|id| format!(" (backup checkpoint: {id})"))
+        .unwrap_or_default();
     Ok(format!(
-        "Wrote {} bytes ({} lines) to {}",
+        "Wrote {} bytes ({} lines) to {}{}",
         content.len(),
         content.lines().count(),
-        path.display()
+        path.display(),
+        cp_note
     ))
 }
 
@@ -626,12 +654,17 @@ fn exec_edit_file(args: &Value, cwd: &str) -> Result<String, String> {
     } else {
         original.replacen(target, replacement, 1)
     };
+    let cp_id = checkpoint::auto_snapshot_before_modify(&path, "auto:edit_file");
     fs::write(&path, &updated).map_err(|e| format!("Failed saving '{}': {e}", path.display()))?;
+    let cp_note = cp_id
+        .map(|id| format!(" (backup checkpoint: {id})"))
+        .unwrap_or_default();
     Ok(format!(
-        "Edited {} (replaced {} of {} match(es))",
+        "Edited {} (replaced {} of {} match(es)){}",
         path.display(),
         if replace_all { count } else { 1 },
-        count
+        count,
+        cp_note
     ))
 }
 

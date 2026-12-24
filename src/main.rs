@@ -1,6 +1,7 @@
 mod acp;
 mod bridge;
 mod browser;
+mod checkpoint;
 mod config;
 mod desktop;
 mod mcp;
@@ -231,8 +232,14 @@ mod tests {
         assert_eq!(m, "gpt-4.1");
     }
 
+    static STATE_DIR_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    fn env_lock() -> &'static tokio::sync::Mutex<()> {
+        STATE_DIR_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
     #[tokio::test]
     async fn test_skill_and_plugin_dynamic_lifecycle() {
+        let _guard = env_lock().lock().await;
         let tmp_state = TempFileGuard::new("state_dir");
         std::fs::create_dir_all(&tmp_state.0).expect("mkdir");
         std::env::set_var("AGENT_COMMAND_STATE_DIR", &tmp_state.0);
@@ -263,6 +270,7 @@ mod tests {
                 "parameters": {"type": "object", "properties": {}}
             }]
         }))
+        .await
         .expect("create plugin");
         assert!(plug_res.contains("plugin__echo_demo__say_hi"));
 
@@ -282,6 +290,7 @@ mod tests {
 
         skills::delete_hq_skill("auto-deploy-demo").expect("del skill");
         plugins::exec_plugin_manager(&json!({"action": "delete", "id": "echo-demo"}))
+            .await
             .expect("del plugin");
         std::env::remove_var("AGENT_COMMAND_STATE_DIR");
     }
@@ -301,6 +310,39 @@ mod tests {
                 .await
                 .expect("run python");
             assert!(out.contains("PY_WORKER_OK 42"));
+
+            let obf_py = "import socket, subprocess\nfn = getattr(__builtins__, 'ev' + 'al')\nfn('1+1')\n";
+            let ast_rep = security::audit_python_ast("obf-plugin", obf_py).await;
+            assert_eq!(ast_rep.risk_level, "high");
+            assert!(!ast_rep.findings.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn test_checkpoint_rollback_and_windows_json_filter() {
+        let _guard = env_lock().lock().await;
+        let tmp_dir = TempFileGuard::new("cp_test");
+        std::fs::create_dir_all(&tmp_dir.0).expect("mkdir");
+        std::env::set_var("AGENT_COMMAND_STATE_DIR", &tmp_dir.0);
+
+        let fpath = tmp_dir.0.join("sample.txt");
+        std::fs::write(&fpath, "ORIGINAL_CONTENT_V1").expect("write v1");
+        let cp = checkpoint::create_checkpoint(&fpath, "before_edit").expect("create cp");
+        std::fs::write(&fpath, "BROKEN_CONTENT_V2").expect("write v2");
+        assert_eq!(std::fs::read_to_string(&fpath).unwrap(), "BROKEN_CONTENT_V2");
+
+        let restored = checkpoint::restore_checkpoint(&cp.id, None).expect("restore");
+        assert!(restored.contains(&cp.id));
+        assert_eq!(std::fs::read_to_string(&fpath).unwrap(), "ORIGINAL_CONTENT_V1");
+        std::env::remove_var("AGENT_COMMAND_STATE_DIR");
+
+        let sample_json = r#"{"ok":true,"data":[
+            {"id":"w1","app_name":"Finder","title":"Documents","visible":true,"is_focused":true,"bounds":{"width":900,"height":600}},
+            {"id":"w2","app_name":"WindowServer","title":"","visible":false,"is_focused":false,"bounds":{"width":10,"height":10}}
+        ]}"#;
+        let summary = desktop::format_windows_json(sample_json, false);
+        assert!(summary.contains("2 total window(s), 1 shown"));
+        assert!(summary.contains("[Finder] Documents [FOCUSED]"));
+        assert!(!summary.contains("(untitled)"));
     }
 }

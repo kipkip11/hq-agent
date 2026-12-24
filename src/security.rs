@@ -1,10 +1,115 @@
+use crate::py_worker;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditReport {
     pub risk_level: String, // "safe" | "warning" | "high"
     pub findings: Vec<String>,
+}
+
+/// On-demand Python AST static security scanner (catches obfuscated `getattr(__builtins__, ...)`,
+/// `exec(compile(...))`, `eval(...)`, `__import__`, raw socket/subprocess combos that bypass regex).
+pub async fn audit_python_ast(label: &str, code: &str) -> AuditReport {
+    if code.trim().is_empty() {
+        return AuditReport {
+            risk_level: "safe".to_string(),
+            findings: Vec::new(),
+        };
+    }
+    let script = format!(
+        concat!(
+            "import ast, json\n",
+            "src = {src}\n",
+            "findings = []\n",
+            "high = False\n",
+            "try:\n",
+            "    tree = ast.parse(src)\n",
+            "    imports = set()\n",
+            "    for node in ast.walk(tree):\n",
+            "        if isinstance(node, ast.Import):\n",
+            "            for a in node.names:\n",
+            "                imports.add(a.name.split('.')[0])\n",
+            "        elif isinstance(node, ast.ImportFrom) and node.module:\n",
+            "            imports.add(node.module.split('.')[0])\n",
+            "        elif isinstance(node, ast.Call):\n",
+            "            fn = node.func\n",
+            "            fname = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else '')\n",
+            "            if fname in ('__import__', 'eval', 'exec', 'compile'):\n",
+            "                high = True\n",
+            "                findings.append(f'[HIGH] AST dynamic execution call: {{fname}}()')\n",
+            "            elif fname == 'getattr' and len(node.args) >= 2:\n",
+            "                a0 = node.args[0]\n",
+            "                if isinstance(a0, ast.Name) and a0.id in ('__builtins__', 'builtins', 'os', 'subprocess'):\n",
+            "                    high = True\n",
+            "                    findings.append('[HIGH] AST obfuscated getattr() on privileged module/builtins')\n",
+            "            elif fname in ('system', 'popen', 'rmtree'):\n",
+            "                findings.append(f'[WARN] AST OS command/delete call: {{fname}}()')\n",
+            "    if 'socket' in imports and ('subprocess' in imports or 'pty' in imports):\n",
+            "        high = True\n",
+            "        findings.append('[HIGH] AST reverse-shell indicator (socket + subprocess/pty)')\n",
+            "except SyntaxError:\n",
+            "    pass\n",
+            "print(json.dumps({{'high': high, 'findings': findings}}))\n"
+        ),
+        src = serde_json::to_string(code).unwrap_or_else(|_| "\"\"".to_string()),
+    );
+
+    let Ok(out) = py_worker::run_python_snippet(&script, ".", 15, &[]).await else {
+        return AuditReport {
+            risk_level: "safe".to_string(),
+            findings: Vec::new(),
+        };
+    };
+    for line in out.lines().rev() {
+        if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
+            let is_high = v.get("high").and_then(|x| x.as_bool()).unwrap_or(false);
+            let findings: Vec<String> = v
+                .get("findings")
+                .and_then(|x| x.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str())
+                        .map(|s| format!("{s} ({label})"))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let risk_level = if is_high {
+                "high"
+            } else if !findings.is_empty() {
+                "warning"
+            } else {
+                "safe"
+            };
+            return AuditReport {
+                risk_level: risk_level.to_string(),
+                findings,
+            };
+        }
+    }
+    AuditReport {
+        risk_level: "safe".to_string(),
+        findings: Vec::new(),
+    }
+}
+
+pub fn merge_reports(mut a: AuditReport, b: AuditReport) -> AuditReport {
+    a.findings.extend(b.findings);
+    let rank = |s: &str| match s {
+        "high" => 2,
+        "warning" => 1,
+        _ => 0,
+    };
+    let best = if rank(&b.risk_level) > rank(&a.risk_level) {
+        b.risk_level
+    } else {
+        a.risk_level
+    };
+    AuditReport {
+        risk_level: best,
+        findings: a.findings,
+    }
 }
 
 /// Static security auditor for Skills (`SKILL.md`) and Dynamic Plugin scripts/manifests,

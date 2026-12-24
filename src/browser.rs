@@ -15,6 +15,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 pub struct BrowserManager {
     child: Mutex<Option<Child>>,
+    active_profile: Mutex<String>,
     cdp_port: AtomicU64,
     cmd_id: AtomicU64,
 }
@@ -23,9 +24,30 @@ impl BrowserManager {
     pub fn new() -> Self {
         Self {
             child: Mutex::new(None),
+            active_profile: Mutex::new("default".to_string()),
             cdp_port: AtomicU64::new(9229),
             cmd_id: AtomicU64::new(1),
         }
+    }
+
+    fn sanitize_profile(raw: &str) -> String {
+        let clean: String = raw
+            .trim()
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect::<String>()
+            .trim_matches(|c| c == '-' || c == '_')
+            .to_string();
+        if clean.is_empty() || clean.len() > 40 {
+            "default".to_string()
+        } else {
+            clean
+        }
+    }
+
+    fn profiles_root() -> PathBuf {
+        state_dir().join("hq_browser_profiles")
     }
 
     fn find_browser_binary() -> Option<String> {
@@ -99,8 +121,22 @@ impl BrowserManager {
         http: &reqwest::Client,
         custom_cdp_url: &str,
         headed: bool,
+        profile: &str,
     ) -> Result<String, String> {
+        let profile_name = Self::sanitize_profile(profile);
         let base_url = self.base_cdp_url(custom_cdp_url);
+
+        if custom_cdp_url.trim().is_empty() {
+            let mut active = self.active_profile.lock().await;
+            if *active != profile_name {
+                let mut guard = self.child.lock().await;
+                if let Some(mut ch) = guard.take() {
+                    let _ = ch.kill().await;
+                }
+                *active = profile_name.clone();
+            }
+        }
+
         if self.is_cdp_alive(http, &base_url).await {
             return Ok(base_url);
         }
@@ -116,7 +152,7 @@ impl BrowserManager {
         };
 
         let port = self.cdp_port.load(Ordering::SeqCst);
-        let profile_dir = state_dir().join("hq_browser_profile");
+        let profile_dir = Self::profiles_root().join(&profile_name);
         let _ = fs::create_dir_all(&profile_dir);
 
         let mut guard = self.child.lock().await;
@@ -133,6 +169,7 @@ impl BrowserManager {
             .arg(format!("--user-data-dir={}", profile_dir.display()))
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
+            .arg("--disable-blink-features=AutomationControlled")
             .arg("--disable-gpu")
             .arg("--window-size=1280,860");
         if !headed {
@@ -279,17 +316,49 @@ impl BrowserManager {
             .trim()
             .to_lowercase();
         let headed = args.get("headed").and_then(|v| v.as_bool()).unwrap_or(false);
+        let profile = args
+            .get("profile")
+            .and_then(|v| v.as_str())
+            .unwrap_or("default");
+
+        if action == "list_profiles" {
+            let root = Self::profiles_root();
+            let mut names = Vec::new();
+            if let Ok(rd) = fs::read_dir(&root) {
+                for entry in rd.flatten() {
+                    if entry.path().is_dir() {
+                        if let Some(n) = entry.file_name().to_str() {
+                            names.push(n.to_string());
+                        }
+                    }
+                }
+            }
+            names.sort();
+            let active = self.active_profile.lock().await.clone();
+            return Ok(format!(
+                "Persistent Browser Profiles (dir: {}, active: {}): [{}]",
+                root.display(),
+                active,
+                if names.is_empty() {
+                    "default".to_string()
+                } else {
+                    names.join(", ")
+                }
+            ));
+        }
 
         if action == "close" {
             let mut guard = self.child.lock().await;
             if let Some(mut ch) = guard.take() {
                 let _ = ch.kill().await;
-                return Ok("Closed managed headless browser.".to_string());
+                return Ok("Closed managed headless browser (persistent profile cookies preserved).".to_string());
             }
             return Ok("No managed browser process was running.".to_string());
         }
 
-        let base_url = self.ensure_browser(http, custom_cdp_url, headed).await?;
+        let base_url = self
+            .ensure_browser(http, custom_cdp_url, headed, profile)
+            .await?;
 
         if action == "tabs" {
             let tabs: Vec<Value> = http

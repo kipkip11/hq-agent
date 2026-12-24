@@ -1,8 +1,8 @@
 [package]
 name = "hq-agent"
-version = "3.0.0"
+version = "3.1.0"
 edition = "2021"
-description = "Ultra-lightweight Hybrid Rust + On-Demand Python autonomous AI Agent v3.0 (ACP v1, Custom API, Browser CDP, Desktop Vision, Chat Bridges, Media/TTS, Dynamic Plugins, Self-Learning Skills, Security Guard, MCP OAuth/HTTP & Cron)"
+description = "Ultra-lightweight Hybrid Rust + On-Demand Python autonomous AI Agent v3.1 (ACP v1, Custom API, Persistent Browser CDP, Desktop Vision, Chat Bridges, Media/TTS/Video, File Checkpoints, Dynamic Plugins, Self-Learning Skills, AST Security Guard, MCP OAuth/HTTP & Cron)"
 license = "MIT"
 
 [[bin]]

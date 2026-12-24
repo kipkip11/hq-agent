@@ -188,27 +188,232 @@ pub async fn exec_media_generate(args: &Value, http: &reqwest::Client) -> Result
                 .map(PathBuf::from)
                 .unwrap_or_else(|| media_dir.join(format!("tts_{}.mp3", Utc::now().format("%Y%m%d_%H%M%S"))));
 
-            // Use on-demand Gateway .venv Python `edge_tts` (free Neural voices, 0 MB idle RAM)
+            // Use on-demand Gateway .venv Python `edge_tts` with automatic retry on transient 0-byte responses
             let py_code = format!(
                 concat!(
-                    "import asyncio, edge_tts\n",
+                    "import asyncio, os, edge_tts\n",
                     "async def main():\n",
-                    "    comm = edge_tts.Communicate({text}, {voice})\n",
-                    "    await comm.save({out})\n",
-                    "    print('TTS_SAVED:', {out})\n",
+                    "    last_err = None\n",
+                    "    for attempt in range(3):\n",
+                    "        try:\n",
+                    "            if os.path.exists({out}):\n",
+                    "                os.remove({out})\n",
+                    "            comm = edge_tts.Communicate({text}, {voice})\n",
+                    "            await comm.save({out})\n",
+                    "            if os.path.isfile({out}) and os.path.getsize({out}) > 128:\n",
+                    "                print('TTS_SAVED:', {out}, os.path.getsize({out}))\n",
+                    "                return\n",
+                    "            last_err = f'empty audio (attempt {{attempt+1}})'\n",
+                    "        except Exception as e:\n",
+                    "            last_err = str(e)\n",
+                    "        await asyncio.sleep(0.7 * (attempt + 1))\n",
+                    "    raise RuntimeError(f'edge_tts failed after 3 attempts: {{last_err}}')\n",
                     "asyncio.run(main())\n"
                 ),
                 text = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string()),
                 voice = serde_json::to_string(voice).unwrap_or_else(|_| "\"vi-VN-HoaiMyNeural\"".to_string()),
                 out = serde_json::to_string(&out_path.display().to_string()).unwrap_or_else(|_| "\"out.mp3\"".to_string()),
             );
-            let res = py_worker::run_python_snippet(&py_code, &media_dir.display().to_string(), 45, &[]).await?;
-            if !out_path.is_file() {
-                return Err(format!("TTS finished but file was not created:\n{res}"));
+            let edge_res = py_worker::run_python_snippet(&py_code, &media_dir.display().to_string(), 60, &[]).await;
+            let mut sz = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+            if edge_res.is_ok() && sz > 128 {
+                return Ok(format!(
+                    "Generated TTS audio ({voice}, {sz} bytes) -> {}",
+                    out_path.display()
+                ));
             }
-            let sz = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+
+            // Offline OS fallback (macOS `say` + `afconvert`, or Windows SAPI) so TTS never silently returns 0 bytes
+            let _ = fs::remove_file(&out_path);
+            #[cfg(target_os = "macos")]
+            {
+                let tmp_aiff = out_path.with_extension("aiff");
+                let say_ok = tokio::process::Command::new("say")
+                    .args(["-o", &tmp_aiff.display().to_string(), text])
+                    .status()
+                    .await
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if say_ok && tmp_aiff.is_file() {
+                    let conv_ok = tokio::process::Command::new("afconvert")
+                        .args([
+                            "-f",
+                            "m4af",
+                            "-d",
+                            "aac",
+                            &tmp_aiff.display().to_string(),
+                            &out_path.display().to_string(),
+                        ])
+                        .status()
+                        .await
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    let _ = fs::remove_file(&tmp_aiff);
+                    sz = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+                    if conv_ok && sz > 128 {
+                        return Ok(format!(
+                            "Generated TTS audio via macOS offline fallback ({sz} bytes; edge_tts transient error) -> {}",
+                            out_path.display()
+                        ));
+                    }
+                }
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let ps = format!(
+                    "Add-Type -AssemblyName System.Speech; \
+                     $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
+                     $s.SetOutputToWaveFile('{}'); \
+                     $s.Speak('{}'); \
+                     $s.Dispose();",
+                    out_path.display().to_string().replace('\'', "''"),
+                    text.replace('\'', "''")
+                );
+                let win_ok = tokio::process::Command::new("powershell")
+                    .args(["-NoProfile", "-Command", &ps])
+                    .status()
+                    .await
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                sz = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+                if win_ok && sz > 128 {
+                    return Ok(format!(
+                        "Generated TTS audio via Windows SAPI offline fallback ({sz} bytes; edge_tts transient error) -> {}",
+                        out_path.display()
+                    ));
+                }
+            }
+
+            Err(format!(
+                "TTS failed to produce non-empty audio (0 bytes). edge_tts detail: {}",
+                edge_res.err().unwrap_or_else(|| "empty output".to_string())
+            ))
+        }
+        "generate_video" => {
+            let prompt = args
+                .get("prompt")
+                .and_then(|v| v.as_str())
+                .ok_or("Missing 'prompt' for generate_video.")?
+                .trim();
+            let fal_key = cfg.media.fal_api_key.trim();
+            if fal_key.is_empty() {
+                return Err(
+                    "Chưa cấu hình fal_api_key trong Cài đặt HQ Agent (Media) để tạo video."
+                        .to_string(),
+                );
+            }
+            let model = args
+                .get("model")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("fal-ai/wan/v2.1/text-to-video");
+            let out_path = args
+                .get("output_path")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    media_dir.join(format!("vid_{}.mp4", Utc::now().format("%Y%m%d_%H%M%S")))
+                });
+
+            let submit_url = format!("https://queue.fal.run/{model}");
+            let mut payload = json!({ "prompt": prompt });
+            if let Some(img) = args.get("image_url").and_then(|v| v.as_str()) {
+                if !img.trim().is_empty() {
+                    payload["image_url"] = json!(img.trim());
+                }
+            }
+            let resp = http
+                .post(&submit_url)
+                .header("Authorization", format!("Key {fal_key}"))
+                .json(&payload)
+                .timeout(Duration::from_secs(60))
+                .send()
+                .await
+                .map_err(|e| format!("fal.ai video submit failed: {e}"))?;
+            let st = resp.status();
+            let body: Value = resp
+                .json()
+                .await
+                .map_err(|e| format!("fal.ai video JSON error: {e}"))?;
+            if !st.is_success() {
+                return Err(format!(
+                    "fal.ai video HTTP {st}: {}",
+                    truncate_chars(&body.to_string(), 300)
+                ));
+            }
+
+            let final_body = if let Some(status_url) = body.get("status_url").and_then(|v| v.as_str()) {
+                let response_url = body
+                    .get("response_url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(status_url)
+                    .to_string();
+                let mut completed = false;
+                for _ in 0..45 {
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                    let poll = http
+                        .get(status_url)
+                        .header("Authorization", format!("Key {fal_key}"))
+                        .timeout(Duration::from_secs(20))
+                        .send()
+                        .await
+                        .map_err(|e| format!("fal.ai poll failed: {e}"))?
+                        .json::<Value>()
+                        .await
+                        .unwrap_or(Value::Null);
+                    match poll.get("status").and_then(|v| v.as_str()).unwrap_or("") {
+                        "COMPLETED" => {
+                            completed = true;
+                            break;
+                        }
+                        "FAILED" | "CANCELLED" => {
+                            return Err(format!("fal.ai video job failed: {poll}"));
+                        }
+                        _ => {}
+                    }
+                }
+                if !completed {
+                    return Err("fal.ai video generation timed out after 180s.".to_string());
+                }
+                http.get(&response_url)
+                    .header("Authorization", format!("Key {fal_key}"))
+                    .timeout(Duration::from_secs(30))
+                    .send()
+                    .await
+                    .map_err(|e| format!("fal.ai fetch result failed: {e}"))?
+                    .json::<Value>()
+                    .await
+                    .map_err(|e| format!("fal.ai result JSON error: {e}"))?
+            } else {
+                body
+            };
+
+            let vid_url = final_body
+                .pointer("/video/url")
+                .or_else(|| final_body.pointer("/data/video/url"))
+                .or_else(|| final_body.pointer("/videos/0/url"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    format!(
+                        "fal.ai video response missing video.url: {}",
+                        truncate_chars(&final_body.to_string(), 280)
+                    )
+                })?;
+
+            let bytes = http
+                .get(vid_url)
+                .timeout(Duration::from_secs(120))
+                .send()
+                .await
+                .map_err(|e| format!("Download video failed: {e}"))?
+                .bytes()
+                .await
+                .map_err(|e| format!("Read video bytes failed: {e}"))?;
+            fs::write(&out_path, &bytes).map_err(|e| format!("Save video failed: {e}"))?;
             Ok(format!(
-                "Generated TTS audio ({voice}, {sz} bytes) -> {}",
+                "Generated video via fal.ai ({model}, {} bytes) -> {}",
+                bytes.len(),
                 out_path.display()
             ))
         }
@@ -226,7 +431,7 @@ pub async fn exec_media_generate(args: &Value, http: &reqwest::Client) -> Result
             py_worker::run_python_snippet(&py_code, &media_dir.display().to_string(), 20, &[]).await
         }
         _ => Err(format!(
-            "Unsupported media_generate action '{action}'. Use: generate_image, tts, image_info."
+            "Unsupported media_generate action '{action}'. Use: generate_image, generate_video, tts, image_info."
         )),
     }
 }

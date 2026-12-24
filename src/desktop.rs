@@ -34,6 +34,120 @@ fn find_binary(names: &[&str]) -> Option<String> {
     None
 }
 
+async fn run_cmd_raw(program: &str, args: &[&str], timeout_secs: u64) -> Result<String, String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = timeout(Duration::from_secs(timeout_secs), cmd.output())
+        .await
+        .map_err(|_| format!("'{program}' timed out after {timeout_secs}s"))?
+        .map_err(|e| format!("Failed executing '{program}': {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    if !out.status.success() && stdout.trim().is_empty() {
+        return Err(format!(
+            "Command '{program}' failed (exit {:?}): {}",
+            out.status.code(),
+            truncate_chars(stderr.trim(), 1000)
+        ));
+    }
+    Ok(stdout)
+}
+
+/// Parse `agent-desktop list-windows` JSON output and return a compact summary of visible windows
+/// so large desktop window lists never truncate mid-JSON.
+pub fn format_windows_json(raw: &str, include_hidden: bool) -> String {
+    let trimmed = raw.trim();
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return truncate_chars(trimmed, 18_000);
+    };
+    let Some(arr) = val.get("data").and_then(|v| v.as_array()) else {
+        return truncate_chars(trimmed, 18_000);
+    };
+    let total = arr.len();
+    let mut visible_rows = Vec::new();
+    let mut app_counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+
+    for w in arr {
+        let app = w
+            .get("app_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Unknown");
+        let title = w
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let is_vis = w
+            .get("visible")
+            .or_else(|| w.get("is_visible"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let is_focused = w
+            .get("is_focused")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let id = w.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        *app_counts.entry(app.to_string()).or_insert(0) += 1;
+
+        if include_hidden || is_vis || is_focused || !title.is_empty() {
+            let b = w.get("bounds");
+            let dims = match (
+                b.and_then(|x| x.get("width")).and_then(|v| v.as_f64()),
+                b.and_then(|x| x.get("height")).and_then(|v| v.as_f64()),
+            ) {
+                (Some(wd), Some(ht)) => format!("{}x{}", wd.round() as i64, ht.round() as i64),
+                _ => String::new(),
+            };
+            let tag = if is_focused {
+                " [FOCUSED]"
+            } else if is_vis {
+                " [VISIBLE]"
+            } else {
+                ""
+            };
+            visible_rows.push(format!(
+                "- [{app}] {}{} (id={}, {}){}",
+                if title.is_empty() { "(untitled)" } else { title },
+                tag,
+                id,
+                dims,
+                ""
+            ));
+        }
+    }
+
+    let mut out = format!(
+        "Desktop Windows Summary: {} total window(s), {} shown (include_hidden={}):\n",
+        total,
+        visible_rows.len(),
+        include_hidden
+    );
+    for row in visible_rows.iter().take(80) {
+        out.push_str(row);
+        out.push('\n');
+    }
+    if visible_rows.len() > 80 {
+        out.push_str(&format!("… ({} more omitted)\n", visible_rows.len() - 80));
+    }
+    if !app_counts.is_empty() {
+        let apps: Vec<String> = app_counts
+            .iter()
+            .take(25)
+            .map(|(k, v)| format!("{k}({v})"))
+            .collect();
+        out.push_str(&format!("Apps: {}\n", apps.join(", ")));
+    }
+    truncate_chars(out.trim(), 18_000)
+}
+
 async fn run_cmd(program: &str, args: &[&str], timeout_secs: u64) -> Result<String, String> {
     let mut cmd = Command::new(program);
     cmd.args(args)
@@ -230,10 +344,15 @@ pub async fn exec_desktop_control(args: &Value) -> Result<String, String> {
             }
         }
         "list_windows" => {
+            let include_hidden = args
+                .get("include_hidden")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             #[cfg(target_os = "macos")]
             {
                 if let Some(ad) = find_binary(&["agent-desktop"]) {
-                    return run_cmd(&ad, &["list-windows"], 15).await;
+                    let raw = run_cmd_raw(&ad, &["list-windows"], 15).await?;
+                    return Ok(format_windows_json(&raw, include_hidden));
                 }
                 return run_cmd(
                     "osascript",
@@ -252,6 +371,7 @@ pub async fn exec_desktop_control(args: &Value) -> Result<String, String> {
             }
             #[cfg(target_os = "linux")]
             {
+                let _ = include_hidden;
                 if let Some(wm) = find_binary(&["wmctrl"]) {
                     return run_cmd(&wm, &["-l"], 15).await;
                 }

@@ -293,7 +293,7 @@ pub async fn execute_plugin_tool(
     Ok(truncate_chars(&text, 20_000))
 }
 
-pub fn exec_plugin_manager(args: &Value) -> Result<String, String> {
+pub async fn exec_plugin_manager(args: &Value) -> Result<String, String> {
     let action = args
         .get("action")
         .and_then(|v| v.as_str())
@@ -409,11 +409,20 @@ pub fn exec_plugin_manager(args: &Value) -> Result<String, String> {
 
             let manifest_path = dir.join("plugin.json");
             let pretty = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
-            let audit_blob = format!(
-                "{pretty}\n{}",
-                args.get("script_content").and_then(|v| v.as_str()).unwrap_or("")
-            );
-            let audit = security::audit_content(&manifest.id, &audit_blob);
+            let script_content = args
+                .get("script_content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let script_name = args
+                .get("script_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let audit_blob = format!("{pretty}\n{script_content}");
+            let mut audit = security::audit_content(&manifest.id, &audit_blob);
+            if script_name.ends_with(".py") || script_content.contains("import ") {
+                let ast_rep = security::audit_python_ast(&manifest.id, script_content).await;
+                audit = security::merge_reports(audit, ast_rep);
+            }
             let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
             if audit.risk_level == "high" && !force {
                 let _ = fs::remove_dir_all(&dir);
