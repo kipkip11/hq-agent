@@ -10,6 +10,7 @@ mod desktop;
 mod docs;
 mod mcp;
 mod media;
+mod memory_engine;
 mod planner;
 mod plugins;
 mod process_mgr;
@@ -504,5 +505,146 @@ mod tests {
         assert!(outl.contains("L   1: fn alpha()"));
 
         std::env::remove_var("AGENT_COMMAND_STATE_DIR");
+    }
+
+    #[test]
+    fn test_auto_episodic_fts5_recall_and_cross_provider_sanitizer() {
+        let tmp = TempFileGuard::new("mem_v51.sqlite");
+        let st = Storage::open(&tmp.0).expect("open db");
+
+        // 1. Record episode on Session 1 (DeepSeek provider)
+        memory_engine::record_turn_episode(
+            &st,
+            "sess_deepseek_1",
+            "/Users/demo/project_alpha/",
+            "deepseek",
+            "deepseek-chat",
+            "Sửa lỗi đăng nhập OAuth2 và tạo file token_guard.rs với mã TOKEN_987654",
+            &[
+                "write_file(src/token_guard.rs)".to_string(),
+                "run_command(cargo test)".to_string(),
+            ],
+            &["src/token_guard.rs".to_string()],
+            "Đã tạo src/token_guard.rs chứa TOKEN_987654 và toàn bộ test pass.",
+        );
+
+        // 2. Open brand-new Session 2 on Anthropic Claude in same workspace (without trailing slash)
+        let recall = memory_engine::build_auto_recall_block(
+            &st,
+            "/Users/demo/project_alpha",
+            "Lúc nãy bạn vừa sửa gì trong dự án này? Mã token là gì?!",
+            "sess_claude_2",
+        );
+        assert!(recall.contains("Auto-Recall"), "recall block should have header: {recall}");
+        assert!(recall.contains("src/token_guard.rs"), "should recall touched file: {recall}");
+        assert!(recall.contains("TOKEN_987654"), "should recall exact outcome: {recall}");
+        assert!(recall.contains("deepseek/deepseek-chat"), "should preserve prior provider/model: {recall}");
+        assert!(recall.contains("phiên trước"), "should mark prior session clearly: {recall}");
+
+        // 3. FTS5 search with punctuation & cross-workspace lookup
+        let hits = st
+            .search_episodes("OAuth2 token_guard.rs?!", None, 5)
+            .expect("fts5 search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session_id, "sess_deepseek_1");
+
+        // 4. Cross-Provider History Sanitizer: OpenAI/DeepSeek -> Anthropic
+        //    - Rewrites invalid tool_call_id (`call:bad/id`) to valid `toolu_*`
+        //    - Repairs orphan tool_result safely (no HTTP 400!)
+        //    - Closes dangling tool_call without tool_result
+        //    - Injects handoff notice into 2nd (dynamic) system message while preserving 1st static cache!
+        let history = vec![
+            providers::LlmMessage {
+                role: "system".to_string(),
+                content: "STATIC_SYSTEM_PROMPT".to_string(),
+                images: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_name: None,
+            },
+            providers::LlmMessage {
+                role: "system".to_string(),
+                content: "DYNAMIC_CONTEXT".to_string(),
+                images: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_name: None,
+            },
+            // Orphaned tool result from before compaction
+            providers::LlmMessage {
+                role: "tool".to_string(),
+                content: "old output from read_file".to_string(),
+                images: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_call_id: Some("ghost_id".to_string()),
+                tool_name: Some("read_file".to_string()),
+            },
+            providers::LlmMessage {
+                role: "assistant".to_string(),
+                content: "Checking file...".to_string(),
+                images: Vec::new(),
+                tool_calls: vec![
+                    providers::LlmToolCall {
+                        id: "call:bad/id-1".to_string(),
+                        name: "read_file".to_string(),
+                        arguments: json!({"path": "a.rs"}),
+                    },
+                    providers::LlmToolCall {
+                        id: "call:dangling-2".to_string(),
+                        name: "run_command".to_string(),
+                        arguments: json!({"command": "ls"}),
+                    },
+                ],
+                tool_call_id: None,
+                tool_name: None,
+            },
+            providers::LlmMessage {
+                role: "tool".to_string(),
+                content: "fn main() {}".to_string(),
+                images: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_call_id: Some("call:bad/id-1".to_string()),
+                tool_name: None,
+            },
+            providers::LlmMessage {
+                role: "user".to_string(),
+                content: "Tiếp tục với Claude nhé".to_string(),
+                images: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_name: None,
+            },
+        ];
+
+        let sanitized = memory_engine::sanitize_history_for_provider(
+            &history,
+            &ProviderKind::Anthropic,
+            Some("deepseek::deepseek-chat"),
+            "anthropic::claude-sonnet-4",
+        );
+
+        // Static system prompt untouched for prompt caching!
+        assert_eq!(sanitized[0].content, "STATIC_SYSTEM_PROMPT");
+        // Dynamic system prompt has seamless handoff marker!
+        assert!(sanitized[1].content.contains("deepseek::deepseek-chat"));
+        assert!(sanitized[1].content.contains("anthropic::claude-sonnet-4"));
+        // Orphan tool result downgraded safely to user context note!
+        assert_eq!(sanitized[2].role, "user");
+        assert!(sanitized[2].content.contains("old output from read_file"));
+        // Assistant tool_calls rewritten to Anthropic-safe `toolu_*`
+        let asst = &sanitized[3];
+        assert_eq!(asst.role, "assistant");
+        assert!(asst.tool_calls[0].id.starts_with("toolu_"));
+        assert!(!asst.tool_calls[0].id.contains(':'));
+        assert!(!asst.tool_calls[0].id.contains('/'));
+        // Matched tool_result inherits rewritten ID and recovered tool_name!
+        assert_eq!(sanitized[4].role, "tool");
+        assert_eq!(sanitized[4].tool_call_id.as_deref(), Some(asst.tool_calls[0].id.as_str()));
+        assert_eq!(sanitized[4].tool_name.as_deref(), Some("read_file"));
+        // Missing 2nd tool_call automatically received a synthetic tool_result before next user msg!
+        assert_eq!(sanitized[5].role, "tool");
+        assert_eq!(sanitized[5].tool_call_id.as_deref(), Some(asst.tool_calls[1].id.as_str()));
+        assert_eq!(sanitized[6].role, "user");
+        assert_eq!(sanitized[6].content, "Tiếp tục với Claude nhé");
     }
 }

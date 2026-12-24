@@ -222,11 +222,13 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
         },
         LlmToolDef {
             name: "memory_read".to_string(),
-            description: "Read saved long-term memory entries from HQ Agent persistent SQLite store.".to_string(),
+            description: "Read saved long-term memory facts AND auto-recorded cross-session/cross-model work episodes (FTS5 search) from HQ Agent persistent SQLite store.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Optional substring filter on memory keys" }
+                    "query": { "type": "string", "description": "Optional search query for memory keys and FTS5 episodic work history" },
+                    "include_episodes": { "type": "boolean", "description": "Include auto-recorded work episodes across sessions/models (default true)" },
+                    "limit": { "type": "integer", "description": "Max episodes to return (default 8)" }
                 }
             }),
         },
@@ -1103,13 +1105,56 @@ fn strip_html(html: &str) -> String {
 
 fn exec_memory_read(args: &Value, storage: &Storage) -> Result<String, String> {
     let q = args.get("query").and_then(|v| v.as_str());
+    let include_episodes = args
+        .get("include_episodes")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .map(|n| n.clamp(1, 30) as usize)
+        .unwrap_or(8);
+
     let rows = storage.memory_read(q)?;
-    if rows.is_empty() {
-        return Ok("No matching memory entries found.".to_string());
+    let episodes = if include_episodes {
+        if let Some(query_str) = q.map(str::trim).filter(|s| !s.is_empty()) {
+            storage.search_episodes(query_str, None, limit).unwrap_or_default()
+        } else {
+            storage.recent_episodes_global(limit).unwrap_or_default()
+        }
+    } else {
+        Vec::new()
+    };
+
+    if rows.is_empty() && episodes.is_empty() {
+        return Ok("No matching memory entries or work episodes found.".to_string());
     }
     let mut out = String::new();
-    for (k, v, ts) in rows {
-        out.push_str(&format!("- [{k}] ({ts}): {v}\n"));
+    if !rows.is_empty() {
+        out.push_str("[Long-Term Memory Facts]\n");
+        for (k, v, ts) in rows {
+            out.push_str(&format!("- [{k}] ({ts}): {v}\n"));
+        }
+    }
+    if !episodes.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("[Auto-Recorded Work Episodes (Cross-Session / Cross-Model)]\n");
+        for ep in episodes {
+            let ts_short = ep.created_at.get(..16).unwrap_or(&ep.created_at).replace('T', " ");
+            out.push_str(&format!(
+                "- [{} | {}/{} | cwd={}] Yêu cầu: {} | Hành động: {} | File: {} | Kết quả: {}\n",
+                ts_short,
+                ep.provider_id,
+                ep.model_name,
+                ep.workspace_cwd,
+                truncate_chars(&ep.user_intent, 120),
+                truncate_chars(&ep.actions_summary, 140),
+                truncate_chars(&ep.files_touched, 120),
+                truncate_chars(&ep.outcome_summary, 180),
+            ));
+        }
     }
     Ok(out)
 }

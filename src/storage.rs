@@ -64,6 +64,20 @@ pub struct PlanRecord {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EpisodeRecord {
+    pub id: i64,
+    pub session_id: String,
+    pub workspace_cwd: String,
+    pub provider_id: String,
+    pub model_name: String,
+    pub user_intent: String,
+    pub actions_summary: String,
+    pub files_touched: String,
+    pub outcome_summary: String,
+    pub created_at: String,
+}
+
 pub struct Storage {
     conn: Mutex<Connection>,
 }
@@ -127,9 +141,30 @@ impl Storage {
                 steps_json TEXT NOT NULL DEFAULT '[]',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
-            );",
+            );
+            CREATE TABLE IF NOT EXISTS episodes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                workspace_cwd TEXT NOT NULL DEFAULT '',
+                provider_id TEXT NOT NULL DEFAULT '',
+                model_name TEXT NOT NULL DEFAULT '',
+                user_intent TEXT NOT NULL DEFAULT '',
+                actions_summary TEXT NOT NULL DEFAULT '',
+                files_touched TEXT NOT NULL DEFAULT '',
+                outcome_summary TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_episodes_cwd ON episodes(workspace_cwd, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_episodes_session ON episodes(session_id, id DESC);",
         )
         .map_err(|e| format!("init schema failed: {e}"))?;
+        let _ = conn.execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS episodes_fts USING fts5(
+                episode_id UNINDEXED,
+                workspace_cwd UNINDEXED,
+                body
+            );",
+        );
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -585,5 +620,236 @@ impl Storage {
         conn.execute("DELETE FROM plans WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_episode(
+        &self,
+        session_id: &str,
+        workspace_cwd: &str,
+        provider_id: &str,
+        model_name: &str,
+        user_intent: &str,
+        actions_summary: &str,
+        files_touched: &str,
+        outcome_summary: &str,
+    ) -> Result<i64, String> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO episodes (session_id, workspace_cwd, provider_id, model_name, user_intent, actions_summary, files_touched, outcome_summary, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                session_id,
+                workspace_cwd,
+                provider_id,
+                model_name,
+                user_intent,
+                actions_summary,
+                files_touched,
+                outcome_summary,
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        let ep_id = conn.last_insert_rowid();
+        let fts_body = format!(
+            "{user_intent} {actions_summary} {files_touched} {outcome_summary} {provider_id} {model_name}"
+        );
+        let _ = conn.execute(
+            "INSERT INTO episodes_fts (episode_id, workspace_cwd, body) VALUES (?1, ?2, ?3)",
+            params![ep_id, workspace_cwd, fts_body],
+        );
+        Ok(ep_id)
+    }
+
+    pub fn recent_episodes_for_workspace(
+        &self,
+        workspace_cwd: &str,
+        limit: usize,
+    ) -> Result<Vec<EpisodeRecord>, String> {
+        let cwd_clean = workspace_cwd.trim().trim_end_matches(|c| c == '/' || c == '\\');
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, session_id, workspace_cwd, provider_id, model_name, user_intent, actions_summary, files_touched, outcome_summary, created_at
+                 FROM episodes
+                 WHERE workspace_cwd = ?1 OR workspace_cwd = ?2
+                 ORDER BY id DESC
+                 LIMIT ?3",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![workspace_cwd, cwd_clean, limit as i64], |r| {
+                Ok(EpisodeRecord {
+                    id: r.get(0)?,
+                    session_id: r.get(1)?,
+                    workspace_cwd: r.get(2)?,
+                    provider_id: r.get(3)?,
+                    model_name: r.get(4)?,
+                    user_intent: r.get(5)?,
+                    actions_summary: r.get(6)?,
+                    files_touched: r.get(7)?,
+                    outcome_summary: r.get(8)?,
+                    created_at: r.get(9)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn recent_episodes_global(&self, limit: usize) -> Result<Vec<EpisodeRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, session_id, workspace_cwd, provider_id, model_name, user_intent, actions_summary, files_touched, outcome_summary, created_at
+                 FROM episodes
+                 ORDER BY id DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok(EpisodeRecord {
+                    id: r.get(0)?,
+                    session_id: r.get(1)?,
+                    workspace_cwd: r.get(2)?,
+                    provider_id: r.get(3)?,
+                    model_name: r.get(4)?,
+                    user_intent: r.get(5)?,
+                    actions_summary: r.get(6)?,
+                    files_touched: r.get(7)?,
+                    outcome_summary: r.get(8)?,
+                    created_at: r.get(9)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn search_episodes(
+        &self,
+        query: &str,
+        workspace_cwd: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<EpisodeRecord>, String> {
+        let tokens: Vec<String> = query
+            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '.')
+            .map(|t| t.trim().trim_matches('.'))
+            .filter(|t| t.chars().count() >= 2)
+            .take(10)
+            .map(|t| t.replace('"', ""))
+            .collect();
+
+        if tokens.is_empty() {
+            return match workspace_cwd.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(cwd) => self.recent_episodes_for_workspace(cwd, limit),
+                None => self.recent_episodes_global(limit),
+            };
+        }
+
+        let fts_query = tokens
+            .iter()
+            .map(|t| format!("\"{t}\""))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut out: Vec<EpisodeRecord> = Vec::new();
+
+        // Try FTS5 BM25 ranked search first
+        let fts_res: Result<Vec<EpisodeRecord>, _> = if let Some(cwd) =
+            workspace_cwd.map(str::trim).filter(|s| !s.is_empty())
+        {
+            conn.prepare(
+                "SELECT e.id, e.session_id, e.workspace_cwd, e.provider_id, e.model_name,
+                        e.user_intent, e.actions_summary, e.files_touched, e.outcome_summary, e.created_at
+                 FROM episodes_fts f
+                 JOIN episodes e ON e.id = CAST(f.episode_id AS INTEGER)
+                 WHERE episodes_fts MATCH ?1 AND e.workspace_cwd = ?2
+                 ORDER BY bm25(episodes_fts) ASC, e.id DESC
+                 LIMIT ?3",
+            )
+            .and_then(|mut stmt| {
+                let rows = stmt.query_map(params![fts_query, cwd, limit as i64], |r| {
+                    Ok(EpisodeRecord {
+                        id: r.get(0)?,
+                        session_id: r.get(1)?,
+                        workspace_cwd: r.get(2)?,
+                        provider_id: r.get(3)?,
+                        model_name: r.get(4)?,
+                        user_intent: r.get(5)?,
+                        actions_summary: r.get(6)?,
+                        files_touched: r.get(7)?,
+                        outcome_summary: r.get(8)?,
+                        created_at: r.get(9)?,
+                    })
+                })?;
+                Ok(rows.flatten().collect())
+            })
+        } else {
+            conn.prepare(
+                "SELECT e.id, e.session_id, e.workspace_cwd, e.provider_id, e.model_name,
+                        e.user_intent, e.actions_summary, e.files_touched, e.outcome_summary, e.created_at
+                 FROM episodes_fts f
+                 JOIN episodes e ON e.id = CAST(f.episode_id AS INTEGER)
+                 WHERE episodes_fts MATCH ?1
+                 ORDER BY bm25(episodes_fts) ASC, e.id DESC
+                 LIMIT ?2",
+            )
+            .and_then(|mut stmt| {
+                let rows = stmt.query_map(params![fts_query, limit as i64], |r| {
+                    Ok(EpisodeRecord {
+                        id: r.get(0)?,
+                        session_id: r.get(1)?,
+                        workspace_cwd: r.get(2)?,
+                        provider_id: r.get(3)?,
+                        model_name: r.get(4)?,
+                        user_intent: r.get(5)?,
+                        actions_summary: r.get(6)?,
+                        files_touched: r.get(7)?,
+                        outcome_summary: r.get(8)?,
+                        created_at: r.get(9)?,
+                    })
+                })?;
+                Ok(rows.flatten().collect())
+            })
+        };
+
+        if let Ok(found) = fts_res {
+            out = found;
+        }
+
+        // Safe LIKE fallback if FTS5 returned nothing (e.g. partial substring match like "TOKEN_987")
+        if out.is_empty() {
+            let pat = format!("%{}%", tokens[0]);
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT id, session_id, workspace_cwd, provider_id, model_name,
+                        user_intent, actions_summary, files_touched, outcome_summary, created_at
+                 FROM episodes
+                 WHERE user_intent LIKE ?1 OR actions_summary LIKE ?1 OR files_touched LIKE ?1 OR outcome_summary LIKE ?1
+                 ORDER BY id DESC
+                 LIMIT ?2",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![pat, limit as i64], |r| {
+                    Ok(EpisodeRecord {
+                        id: r.get(0)?,
+                        session_id: r.get(1)?,
+                        workspace_cwd: r.get(2)?,
+                        provider_id: r.get(3)?,
+                        model_name: r.get(4)?,
+                        user_intent: r.get(5)?,
+                        actions_summary: r.get(6)?,
+                        files_touched: r.get(7)?,
+                        outcome_summary: r.get(8)?,
+                        created_at: r.get(9)?,
+                    })
+                }) {
+                    out = rows.flatten().collect();
+                }
+            }
+        }
+
+        Ok(out)
     }
 }

@@ -2,6 +2,7 @@ use crate::bridge;
 use crate::browser::BrowserManager;
 use crate::config::HqAgentConfig;
 use crate::mcp::McpManager;
+use crate::memory_engine;
 use crate::plugins;
 use crate::process_mgr::ProcessManager;
 use crate::providers::{self, LlmMessage, LlmStreamEvent, LlmToolCall, LlmToolDef, LlmUsage};
@@ -30,6 +31,7 @@ pub struct AcpServer {
     next_server_req_id: Arc<AtomicU64>,
     cancel_channels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     approved_sessions: Arc<Mutex<HashSet<String>>>,
+    session_last_models: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl AcpServer {
@@ -47,6 +49,7 @@ impl AcpServer {
             next_server_req_id: Arc::new(AtomicU64::new(100_000)),
             cancel_channels: Arc::new(Mutex::new(HashMap::new())),
             approved_sessions: Arc::new(Mutex::new(HashSet::new())),
+            session_last_models: Arc::new(Mutex::new(HashMap::new())),
         });
         Ok((srv, stdout_rx))
     }
@@ -606,7 +609,17 @@ impl AcpServer {
         let refreshed_rec = self.storage.get_session(session_id)?.unwrap_or(rec);
         let ws_ctx = tools::build_workspace_context(&cwd, cfg.load_workspace_skills, &self.storage);
         let catalog_hint = token_opt::build_tool_catalog_hint(&active_groups);
+        let auto_recall = memory_engine::build_auto_recall_block(
+            &self.storage,
+            &cwd,
+            user_prompt,
+            session_id,
+        );
         let mut dynamic_system = format!("{ws_ctx}\n{catalog_hint}");
+        if !auto_recall.trim().is_empty() {
+            dynamic_system.push('\n');
+            dynamic_system.push_str(&auto_recall);
+        }
         if !refreshed_rec.summary.trim().is_empty() {
             dynamic_system.push_str("\n[Tóm tắt ngữ cảnh các lượt trước:]\n");
             dynamic_system.push_str(&refreshed_rec.summary);
@@ -654,11 +667,33 @@ impl AcpServer {
             });
         }
 
+        let current_model_tag = format!("{}::{}", provider.id, model_name);
+        let prev_model_tag = {
+            let guard = self.session_last_models.lock().await;
+            guard.get(session_id).cloned()
+        };
+
         let mut total_usage = LlmUsage::default();
         let max_turns = cfg.max_turns.clamp(1, 150);
+        let mut turn_actions: Vec<String> = Vec::new();
+        let mut turn_files: Vec<String> = Vec::new();
+        let mut last_assistant_reply = String::new();
 
         for _step in 0..max_turns {
             if *cancel_rx.borrow() {
+                if !turn_actions.is_empty() || !last_assistant_reply.trim().is_empty() {
+                    memory_engine::record_turn_episode(
+                        &self.storage,
+                        session_id,
+                        &cwd,
+                        &provider.id,
+                        &model_name,
+                        user_prompt,
+                        &turn_actions,
+                        &turn_files,
+                        &last_assistant_reply,
+                    );
+                }
                 return Ok(("cancelled".to_string(), total_usage));
             }
 
@@ -691,9 +726,16 @@ impl AcpServer {
                 }
             });
 
-            // Apply Rolling Observation Masking before sending to LLM (keeps last 4 tool results verbatim,
-            // collapses older bulky outputs into 1-line metadata stubs -> cuts long-session tokens by ~50%!)
-            let (wire_messages, _, _) = token_opt::apply_observation_masking(&messages, 4, 600);
+            // Apply Rolling Observation Masking + Cross-Provider History Sanitizer before sending to LLM
+            // (cuts long-session tokens by ~50% AND guarantees zero wire errors / zero amnesia when
+            // switching between OpenAI-compat/DeepSeek, Anthropic Claude, Gemini, or Ollama mid-session!)
+            let (masked_messages, _, _) = token_opt::apply_observation_masking(&messages, 4, 600);
+            let wire_messages = memory_engine::sanitize_history_for_provider(
+                &masked_messages,
+                &provider.kind,
+                prev_model_tag.as_deref(),
+                &current_model_tag,
+            );
 
             let chat_fut = providers::stream_chat(
                 &self.http,
@@ -761,7 +803,26 @@ impl AcpServer {
                 tool_name: None,
             });
 
+            if !turn.text.trim().is_empty() {
+                last_assistant_reply = turn.text.clone();
+            }
+
             if turn.tool_calls.is_empty() {
+                memory_engine::record_turn_episode(
+                    &self.storage,
+                    session_id,
+                    &cwd,
+                    &provider.id,
+                    &model_name,
+                    user_prompt,
+                    &turn_actions,
+                    &turn_files,
+                    &last_assistant_reply,
+                );
+                self.session_last_models
+                    .lock()
+                    .await
+                    .insert(session_id.to_string(), current_model_tag.clone());
                 return Ok(("end_turn".to_string(), total_usage));
             }
 
@@ -829,6 +890,15 @@ impl AcpServer {
                         }
                         Err(e) => ("failed", format!("Tool error: {e}")),
                     };
+                    turn_actions.push(memory_engine::format_tool_action(
+                        &tc.name,
+                        &tc.arguments,
+                        status_str == "completed",
+                    ));
+                    turn_files.extend(memory_engine::extract_files_from_tool_call(
+                        &tc.name,
+                        &tc.arguments,
+                    ));
                     self.send_session_update(
                         session_id,
                         json!({
@@ -925,6 +995,16 @@ impl AcpServer {
                         }
                     };
 
+                    turn_actions.push(memory_engine::format_tool_action(
+                        &tc.name,
+                        &tc.arguments,
+                        status_str == "completed",
+                    ));
+                    turn_files.extend(memory_engine::extract_files_from_tool_call(
+                        &tc.name,
+                        &tc.arguments,
+                    ));
+
                     self.send_session_update(
                         session_id,
                         json!({
@@ -979,6 +1059,21 @@ impl AcpServer {
             }
         }
 
+        memory_engine::record_turn_episode(
+            &self.storage,
+            session_id,
+            &cwd,
+            &provider.id,
+            &model_name,
+            user_prompt,
+            &turn_actions,
+            &turn_files,
+            &last_assistant_reply,
+        );
+        self.session_last_models
+            .lock()
+            .await
+            .insert(session_id.to_string(), current_model_tag);
         Ok(("max_turn_requests".to_string(), total_usage))
     }
 
