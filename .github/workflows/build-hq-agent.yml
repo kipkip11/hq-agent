@@ -1,0 +1,44 @@
+name: Build HQ Agent Cross-Platform Binaries
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: hq-agent-windows-x64.exe
+            bin: target/release/hq-agent.exe
+          - os: ubuntu-latest
+            artifact: hq-agent-linux-x64
+            bin: target/release/hq-agent
+          - os: macos-latest
+            artifact: hq-agent-macos-arm64
+            bin: target/release/hq-agent
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run unit tests
+        run: cargo test --locked || cargo test
+      - name: Build release binary
+        run: cargo build --release
+      - name: Verify binary
+        shell: bash
+        run: |
+          ls -lh "${{ matrix.bin }}"
+          "./${{ matrix.bin }}" --version
+      - name: Stage artifact
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "${{ matrix.bin }}" "dist/${{ matrix.artifact }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}

@@ -1,0 +1,863 @@
+use crate::config::HqAgentConfig;
+use crate::mcp::McpManager;
+use crate::providers::{self, LlmMessage, LlmStreamEvent, LlmToolCall, LlmUsage};
+use crate::storage::Storage;
+use crate::tools;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, oneshot, watch, Mutex};
+use uuid::Uuid;
+
+pub struct AcpServer {
+    storage: Arc<Storage>,
+    http: reqwest::Client,
+    mcp: Arc<McpManager>,
+    stdout_tx: mpsc::UnboundedSender<String>,
+    pending_client_reqs: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    next_server_req_id: Arc<AtomicU64>,
+    cancel_channels: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    approved_sessions: Arc<Mutex<HashSet<String>>>,
+}
+
+impl AcpServer {
+    pub fn new(storage: Storage) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<String>), String> {
+        let http = providers::build_http_client()?;
+        let (stdout_tx, stdout_rx) = mpsc::unbounded_channel();
+        let srv = Arc::new(Self {
+            storage: Arc::new(storage),
+            http,
+            mcp: Arc::new(McpManager::new()),
+            stdout_tx,
+            pending_client_reqs: Arc::new(Mutex::new(HashMap::new())),
+            next_server_req_id: Arc::new(AtomicU64::new(100_000)),
+            cancel_channels: Arc::new(Mutex::new(HashMap::new())),
+            approved_sessions: Arc::new(Mutex::new(HashSet::new())),
+        });
+        Ok((srv, stdout_rx))
+    }
+
+    fn send_json(&self, val: &Value) {
+        if let Ok(line) = serde_json::to_string(val) {
+            let _ = self.stdout_tx.send(line);
+        }
+    }
+
+    fn send_result(&self, id: &Value, result: Value) {
+        self.send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": result,
+        }));
+    }
+
+    fn send_error(&self, id: &Value, code: i64, message: &str) {
+        self.send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": code,
+                "message": message,
+            }
+        }));
+    }
+
+    fn send_session_update(&self, session_id: &str, update: Value) {
+        self.send_json(&json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": update,
+            }
+        }));
+    }
+
+    async fn request_permission(
+        &self,
+        session_id: &str,
+        tool_call_id: &str,
+        title: &str,
+        raw_input: &Value,
+    ) -> bool {
+        {
+            let approved = self.approved_sessions.lock().await;
+            if approved.contains(session_id) || approved.contains("*") {
+                return true;
+            }
+        }
+
+        let req_id = self.next_server_req_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut pending = self.pending_client_reqs.lock().await;
+            pending.insert(req_id, tx);
+        }
+
+        self.send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": session_id,
+                "toolCall": {
+                    "toolCallId": tool_call_id,
+                    "title": title,
+                    "rawInput": raw_input,
+                },
+                "options": [
+                    { "optionId": "allow-once", "kind": "allow_once", "name": "Allow Once" },
+                    { "optionId": "allow-session", "kind": "allow_session", "name": "Allow Session" },
+                    { "optionId": "allow-always", "kind": "allow_always", "name": "Always Allow" },
+                    { "optionId": "deny", "kind": "reject_once", "name": "Deny" }
+                ]
+            }
+        }));
+
+        let resp = match tokio::time::timeout(std::time::Duration::from_secs(600), rx).await {
+            Ok(Ok(v)) => v,
+            _ => {
+                let mut pending = self.pending_client_reqs.lock().await;
+                pending.remove(&req_id);
+                return false;
+            }
+        };
+
+        let outcome_obj = resp.get("outcome").unwrap_or(&Value::Null);
+        let outcome = outcome_obj
+            .get("outcome")
+            .and_then(|v| v.as_str())
+            .unwrap_or("cancelled");
+        if outcome != "selected" {
+            return false;
+        }
+        let opt_id = outcome_obj
+            .get("optionId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("deny");
+        match opt_id {
+            "allow-always" => {
+                self.approved_sessions.lock().await.insert("*".to_string());
+                true
+            }
+            "allow-session" => {
+                self.approved_sessions
+                    .lock()
+                    .await
+                    .insert(session_id.to_string());
+                true
+            }
+            "allow-once" => true,
+            _ => false,
+        }
+    }
+
+    pub async fn run_stdio(self: Arc<Self>, mut stdout_rx: mpsc::UnboundedReceiver<String>) {
+        // Dedicated stdout writer task
+        let writer_handle = tokio::spawn(async move {
+            let mut stdout = tokio::io::stdout();
+            while let Some(line) = stdout_rx.recv().await {
+                if stdout.write_all(line.as_bytes()).await.is_err() {
+                    break;
+                }
+                if stdout.write_all(b"\n").await.is_err() {
+                    break;
+                }
+                let _ = stdout.flush().await;
+            }
+        });
+
+        let stdin = tokio::io::stdin();
+        let mut reader = BufReader::new(stdin);
+        let mut line = String::new();
+
+        loop {
+            line.clear();
+            match reader.read_line(&mut line).await {
+                Ok(0) => break,
+                Ok(_) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                        continue;
+                    };
+
+                    // Response to our server->client request (e.g. session/request_permission)
+                    if msg.get("method").is_none() && msg.get("id").is_some() {
+                        if let Some(id_num) = msg.get("id").and_then(|v| v.as_u64()) {
+                            let tx = self.pending_client_reqs.lock().await.remove(&id_num);
+                            if let Some(tx) = tx {
+                                let res = msg.get("result").cloned().unwrap_or(Value::Null);
+                                let _ = tx.send(res);
+                            }
+                        }
+                        continue;
+                    }
+
+                    let method = msg
+                        .get("method")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+                    let id = msg.get("id").cloned();
+
+                    match method.as_str() {
+                        "initialize" => {
+                            if let Some(id) = id {
+                                self.send_result(
+                                    &id,
+                                    json!({
+                                        "protocolVersion": 1,
+                                        "agentInfo": {
+                                            "name": "hq-agent",
+                                            "version": env!("CARGO_PKG_VERSION"),
+                                        },
+                                        "agentCapabilities": {
+                                            "loadSession": true,
+                                            "promptCapabilities": {
+                                                "image": true,
+                                                "embeddedContext": true
+                                            }
+                                        },
+                                        "authMethods": []
+                                    }),
+                                );
+                            }
+                        }
+                        "authenticate" => {
+                            if let Some(id) = id {
+                                self.send_result(&id, json!({ "authenticated": true }));
+                            }
+                        }
+                        "session/list" => {
+                            if let Some(id) = id {
+                                let cwd = params.get("cwd").and_then(|v| v.as_str());
+                                match self.storage.list_sessions(cwd, 100) {
+                                    Ok(recs) => {
+                                        let items: Vec<Value> = recs
+                                            .into_iter()
+                                            .map(|r| {
+                                                json!({
+                                                    "sessionId": r.session_id,
+                                                    "title": if r.title.is_empty() { format!("HQ Agent ({})", r.session_id.chars().take(8).collect::<String>()) } else { r.title },
+                                                    "cwd": r.cwd,
+                                                    "updatedAt": r.updated_at,
+                                                })
+                                            })
+                                            .collect();
+                                        self.send_result(&id, json!({ "sessions": items }));
+                                    }
+                                    Err(e) => self.send_error(&id, -32000, &e),
+                                }
+                            }
+                        }
+                        "session/new" => {
+                            if let Some(id) = id {
+                                let cwd = params
+                                    .get("cwd")
+                                    .and_then(|v| v.as_str())
+                                    .map(String::from)
+                                    .unwrap_or_else(|| {
+                                        std::env::current_dir()
+                                            .map(|p| p.display().to_string())
+                                            .unwrap_or_else(|_| ".".to_string())
+                                    });
+                                let sid = format!("hq_{}", Uuid::new_v4().simple());
+                                let cfg = HqAgentConfig::load_or_create();
+                                let default_model = if !cfg.active_model.is_empty() {
+                                    Some(cfg.active_model.as_str())
+                                } else {
+                                    None
+                                };
+                                let _ = self.storage.upsert_session(&sid, "", &cwd, default_model);
+                                self.send_result(&id, build_session_models_payload(&sid, &cfg, default_model));
+                            }
+                        }
+                        "session/resume" | "session/load" => {
+                            if let Some(id) = id {
+                                let sid = params
+                                    .get("sessionId")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string();
+                                let cwd = params
+                                    .get("cwd")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                if sid.is_empty() {
+                                    self.send_error(&id, -32602, "Missing sessionId");
+                                    continue;
+                                }
+                                let cfg = HqAgentConfig::load_or_create();
+                                let rec = match self.storage.get_session(&sid) {
+                                    Ok(Some(existing)) => existing,
+                                    _ => {
+                                        let eff_cwd = if cwd.is_empty() {
+                                            std::env::current_dir()
+                                                .map(|p| p.display().to_string())
+                                                .unwrap_or_else(|_| ".".to_string())
+                                        } else {
+                                            cwd
+                                        };
+                                        self.storage
+                                            .upsert_session(&sid, "", &eff_cwd, Some(&cfg.active_model))
+                                            .unwrap_or_else(|_| crate::storage::SessionRecord {
+                                                session_id: sid.clone(),
+                                                title: String::new(),
+                                                cwd: eff_cwd,
+                                                model: Some(cfg.active_model.clone()),
+                                                summary: String::new(),
+                                                created_at: String::new(),
+                                                updated_at: String::new(),
+                                            })
+                                    }
+                                };
+                                self.send_result(
+                                    &id,
+                                    build_session_models_payload(&sid, &cfg, rec.model.as_deref()),
+                                );
+                            }
+                        }
+                        "session/set_config_option" | "session/set_model" => {
+                            if let Some(id) = id {
+                                let sid = params
+                                    .get("sessionId")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                let config_id = params
+                                    .get("configId")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("model");
+                                let val = params
+                                    .get("value")
+                                    .or_else(|| params.get("modelId"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                if !sid.is_empty() && config_id == "model" && !val.is_empty() {
+                                    let _ = self.storage.upsert_session(sid, "", "", Some(val));
+                                }
+                                self.send_result(&id, json!({ "ok": true }));
+                            }
+                        }
+                        "session/cancel" => {
+                            let sid = params
+                                .get("sessionId")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            if let Some(tx) = self.cancel_channels.lock().await.get(sid) {
+                                let _ = tx.send(true);
+                            }
+                            if let Some(id) = id {
+                                self.send_result(&id, json!({ "cancelled": true }));
+                            }
+                        }
+                        "session/prompt" => {
+                            if let Some(id) = id {
+                                let srv = Arc::clone(&self);
+                                tokio::spawn(async move {
+                                    srv.handle_prompt(id, params).await;
+                                });
+                            }
+                        }
+                        _ => {
+                            if let Some(id) = id {
+                                self.send_error(&id, -32601, &format!("Unsupported method: {method}"));
+                            }
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
+        drop(self.stdout_tx.clone());
+        let _ = writer_handle.await;
+    }
+
+    async fn handle_prompt(self: Arc<Self>, req_id: Value, params: Value) {
+        let session_id = params
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if session_id.is_empty() {
+            self.send_error(&req_id, -32602, "Missing sessionId");
+            return;
+        }
+
+        let prompt_text = extract_prompt_text(params.get("prompt"));
+        if prompt_text.trim().is_empty() {
+            self.send_error(&req_id, -32602, "Prompt is empty");
+            return;
+        }
+
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        self.cancel_channels
+            .lock()
+            .await
+            .insert(session_id.clone(), cancel_tx);
+
+        let result = self
+            .run_agent_loop(&session_id, &prompt_text, &mut cancel_rx)
+            .await;
+
+        self.cancel_channels.lock().await.remove(&session_id);
+
+        match result {
+            Ok((stop_reason, usage)) => {
+                self.send_result(
+                    &req_id,
+                    json!({
+                        "stopReason": stop_reason,
+                        "usage": {
+                            "inputTokens": usage.input_tokens,
+                            "outputTokens": usage.output_tokens,
+                            "totalTokens": usage.total_tokens,
+                        }
+                    }),
+                );
+            }
+            Err(err_msg) => {
+                self.send_error(&req_id, -32000, &err_msg);
+            }
+        }
+    }
+
+    async fn run_agent_loop(
+        &self,
+        session_id: &str,
+        user_prompt: &str,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> Result<(String, LlmUsage), String> {
+        let cfg = HqAgentConfig::load_or_create();
+        let rec = match self.storage.get_session(session_id)? {
+            Some(r) => r,
+            None => {
+                let cwd = std::env::current_dir()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| ".".to_string());
+                self.storage
+                    .upsert_session(session_id, "", &cwd, Some(&cfg.active_model))?
+            }
+        };
+
+        let cwd = if rec.cwd.trim().is_empty() {
+            std::env::current_dir()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| ".".to_string())
+        } else {
+            rec.cwd.clone()
+        };
+
+        // Update session title on first prompt
+        if rec.title.trim().is_empty() {
+            let clean_title = user_prompt
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or(user_prompt)
+                .trim();
+            let title = tools::truncate_chars(clean_title, 72);
+            let _ = self.storage.upsert_session(session_id, &title, &cwd, None);
+            self.send_session_update(
+                session_id,
+                json!({
+                    "sessionUpdate": "session_info_update",
+                    "title": title,
+                }),
+            );
+        }
+
+        let (provider, model_name) = cfg
+            .resolve_provider_and_model(rec.model.as_deref())
+            .ok_or_else(|| {
+                "HQ Agent chưa có Provider nào được cấu hình. Hãy mở Cài đặt HQ Agent để thêm Custom API / Provider.".to_string()
+            })?;
+
+        if provider.base_url.trim().is_empty() {
+            return Err(format!(
+                "Provider '{}' chưa có Base URL. Hãy cập nhật trong Cài đặt HQ Agent.",
+                provider.name
+            ));
+        }
+
+        // Save incoming user message
+        self.storage
+            .append_message(session_id, "user", user_prompt, None, None, None, None)?;
+
+        // Auto-compact older turns if stored history exceeds budget
+        self.maybe_compact_session(session_id, cfg.compact_threshold_chars)?;
+
+        // Load tools (10 built-in + any configured MCP stdio servers)
+        let mut all_tools = tools::builtin_tool_defs();
+        if !cfg.mcp_servers.is_empty() {
+            let mcp_tools = self.mcp.sync_servers(&cfg.mcp_servers).await;
+            all_tools.extend(mcp_tools);
+        }
+
+        let refreshed_rec = self.storage.get_session(session_id)?.unwrap_or(rec);
+        let ws_ctx = tools::build_workspace_context(&cwd, cfg.load_workspace_skills);
+        let mut full_system = format!("{}\n\n{}", cfg.system_prompt, ws_ctx);
+        if !refreshed_rec.summary.trim().is_empty() {
+            full_system.push_str("\n[Tóm tắt ngữ cảnh các lượt trước:]\n");
+            full_system.push_str(&refreshed_rec.summary);
+        }
+
+        let stored = self.storage.get_messages(session_id, 120)?;
+        let mut messages: Vec<LlmMessage> = Vec::with_capacity(stored.len() + 2);
+        messages.push(LlmMessage {
+            role: "system".to_string(),
+            content: full_system,
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+        });
+
+        let last_idx = stored.len().saturating_sub(1);
+        for (idx, m) in stored.into_iter().enumerate() {
+            let tool_calls: Vec<LlmToolCall> = m
+                .tool_calls_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            let images = if idx == last_idx && m.role == "user" {
+                tools::extract_attached_images(&m.content)
+            } else {
+                Vec::new()
+            };
+            messages.push(LlmMessage {
+                role: m.role,
+                content: m.content,
+                images,
+                tool_calls,
+                tool_call_id: m.tool_call_id,
+                tool_name: m.tool_name,
+            });
+        }
+
+        let mut total_usage = LlmUsage::default();
+        let max_turns = cfg.max_turns.clamp(1, 150);
+
+        for _step in 0..max_turns {
+            if *cancel_rx.borrow() {
+                return Ok(("cancelled".to_string(), total_usage));
+            }
+
+            let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<LlmStreamEvent>();
+            let sid_stream = session_id.to_string();
+            let out_tx = self.stdout_tx.clone();
+            let forwarder = tokio::spawn(async move {
+                while let Some(ev) = ev_rx.recv().await {
+                    let update = match ev {
+                        LlmStreamEvent::TextDelta(t) => json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": t }
+                        }),
+                        LlmStreamEvent::ThoughtDelta(t) => json!({
+                            "sessionUpdate": "agent_thought_chunk",
+                            "content": { "type": "text", "text": t }
+                        }),
+                    };
+                    let payload = json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": sid_stream,
+                            "update": update
+                        }
+                    });
+                    if let Ok(line) = serde_json::to_string(&payload) {
+                        let _ = out_tx.send(line);
+                    }
+                }
+            });
+
+            let chat_fut = providers::stream_chat(
+                &self.http,
+                &provider,
+                &model_name,
+                &messages,
+                &all_tools,
+                cfg.temperature,
+                cfg.max_tokens,
+                ev_tx,
+            );
+
+            let turn_res = tokio::select! {
+                res = chat_fut => res,
+                _ = cancel_rx.changed() => {
+                    forwarder.abort();
+                    return Ok(("cancelled".to_string(), total_usage));
+                }
+            };
+            let _ = forwarder.await;
+
+            let turn = turn_res?;
+            total_usage.input_tokens += turn.usage.input_tokens;
+            total_usage.output_tokens += turn.usage.output_tokens;
+            total_usage.total_tokens += turn.usage.total_tokens;
+
+            if turn.usage.total_tokens > 0 {
+                self.send_session_update(
+                    session_id,
+                    json!({
+                        "sessionUpdate": "usage_update",
+                        "inputTokens": total_usage.input_tokens,
+                        "outputTokens": total_usage.output_tokens,
+                        "totalTokens": total_usage.total_tokens,
+                    }),
+                );
+            }
+
+            let tc_json = if turn.tool_calls.is_empty() {
+                None
+            } else {
+                serde_json::to_string(&turn.tool_calls).ok()
+            };
+            let thought_opt = if turn.thought.trim().is_empty() {
+                None
+            } else {
+                Some(turn.thought.as_str())
+            };
+            self.storage.append_message(
+                session_id,
+                "assistant",
+                &turn.text,
+                thought_opt,
+                tc_json.as_deref(),
+                None,
+                None,
+            )?;
+
+            messages.push(LlmMessage {
+                role: "assistant".to_string(),
+                content: turn.text.clone(),
+                images: Vec::new(),
+                tool_calls: turn.tool_calls.clone(),
+                tool_call_id: None,
+                tool_name: None,
+            });
+
+            if turn.tool_calls.is_empty() {
+                return Ok(("end_turn".to_string(), total_usage));
+            }
+
+            // Execute each tool call and feed results back to LLM
+            for tc in &turn.tool_calls {
+                if *cancel_rx.borrow() {
+                    return Ok(("cancelled".to_string(), total_usage));
+                }
+
+                let title = tools::tool_display_title(&tc.name, &tc.arguments);
+                let kind = tools::tool_kind(&tc.name);
+
+                self.send_session_update(
+                    session_id,
+                    json!({
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": tc.id,
+                        "title": title,
+                        "status": "running",
+                        "kind": kind,
+                        "rawInput": tc.arguments,
+                    }),
+                );
+
+                let allowed = if tools::tool_needs_permission(&tc.name) {
+                    self.request_permission(session_id, &tc.id, &title, &tc.arguments)
+                        .await
+                } else {
+                    true
+                };
+
+                let (status_str, tool_output) = if !allowed {
+                    (
+                        "failed",
+                        "Permission denied by user for this tool call.".to_string(),
+                    )
+                } else {
+                    match tools::execute_tool(
+                        &tc.name,
+                        &tc.arguments,
+                        &cwd,
+                        &self.storage,
+                        &self.http,
+                        &self.mcp,
+                    )
+                    .await
+                    {
+                        Ok(out) => ("completed", out),
+                        Err(e) => ("failed", format!("Tool error: {e}")),
+                    }
+                };
+
+                self.send_session_update(
+                    session_id,
+                    json!({
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": tc.id,
+                        "title": title,
+                        "status": status_str,
+                        "kind": kind,
+                        "rawInput": tc.arguments,
+                    }),
+                );
+
+                self.storage.append_message(
+                    session_id,
+                    "tool",
+                    &tool_output,
+                    None,
+                    None,
+                    Some(&tc.id),
+                    Some(&tc.name),
+                )?;
+
+                messages.push(LlmMessage {
+                    role: "tool".to_string(),
+                    content: tool_output,
+                    images: Vec::new(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: Some(tc.id.clone()),
+                    tool_name: Some(tc.name.clone()),
+                });
+            }
+        }
+
+        Ok(("max_turn_requests".to_string(), total_usage))
+    }
+
+    fn maybe_compact_session(&self, session_id: &str, threshold_chars: usize) -> Result<(), String> {
+        let msgs = self.storage.get_messages(session_id, 500)?;
+        let total_chars: usize = msgs.iter().map(|m| m.content.len()).sum();
+        if total_chars <= threshold_chars || msgs.len() <= 16 {
+            return Ok(());
+        }
+
+        let keep_tail = 12usize;
+        let split_at = msgs.len().saturating_sub(keep_tail);
+        if split_at == 0 {
+            return Ok(());
+        }
+        let older = &msgs[..split_at];
+        let keep_from_id = msgs[split_at].id;
+
+        let mut summary = self
+            .storage
+            .get_session(session_id)?
+            .map(|r| r.summary)
+            .unwrap_or_default();
+        if !summary.is_empty() {
+            summary.push('\n');
+        }
+        for m in older {
+            if m.role == "user" || (m.role == "assistant" && !m.content.trim().is_empty()) {
+                let role_lbl = if m.role == "user" { "User" } else { "Assistant" };
+                summary.push_str(&format!(
+                    "- {role_lbl}: {}\n",
+                    tools::truncate_chars(m.content.trim(), 240)
+                ));
+            }
+        }
+        let bounded_summary = if summary.len() > 8000 {
+            summary[summary.len() - 8000..].to_string()
+        } else {
+            summary
+        };
+        self.storage.set_session_summary(session_id, &bounded_summary)?;
+        self.storage.delete_messages_before_id(session_id, keep_from_id)?;
+        Ok(())
+    }
+}
+
+fn build_session_models_payload(
+    session_id: &str,
+    cfg: &HqAgentConfig,
+    current_model: Option<&str>,
+) -> Value {
+    let available = cfg.list_available_models();
+    let current = current_model
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from)
+        .or_else(|| {
+            if !cfg.active_model.is_empty() {
+                Some(cfg.active_model.clone())
+            } else {
+                available.first().map(|(id, _, _)| id.clone())
+            }
+        })
+        .unwrap_or_default();
+
+    let available_models: Vec<Value> = available
+        .iter()
+        .map(|(id, name, group)| {
+            json!({
+                "modelId": id,
+                "name": format!("{name} ({group})"),
+            })
+        })
+        .collect();
+
+    let mut grouped: HashMap<String, Vec<Value>> = HashMap::new();
+    for (id, name, group) in &available {
+        grouped.entry(group.clone()).or_default().push(json!({
+            "value": id,
+            "name": name,
+        }));
+    }
+    let config_entries: Vec<Value> = grouped
+        .into_iter()
+        .map(|(group, options)| {
+            json!({
+                "name": group,
+                "group": group,
+                "options": options,
+            })
+        })
+        .collect();
+
+    json!({
+        "sessionId": session_id,
+        "models": {
+            "availableModels": available_models,
+            "currentModelId": current,
+        },
+        "configOptions": [
+            {
+                "id": "model",
+                "name": "Model",
+                "currentValue": current,
+                "options": config_entries,
+            }
+        ]
+    })
+}
+
+fn extract_prompt_text(prompt: Option<&Value>) -> String {
+    let Some(val) = prompt else {
+        return String::new();
+    };
+    if let Some(s) = val.as_str() {
+        return s.to_string();
+    }
+    if let Some(arr) = val.as_array() {
+        let mut out = String::new();
+        for item in arr {
+            if item.get("type").and_then(|v| v.as_str()) == Some("text") {
+                if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                    out.push_str(t);
+                }
+            }
+        }
+        return out;
+    }
+    String::new()
+}
