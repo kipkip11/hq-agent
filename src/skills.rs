@@ -1,4 +1,5 @@
 use crate::config::state_dir;
+use crate::security;
 use crate::tools::truncate_chars;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -409,11 +410,85 @@ pub async fn exec_skill_manager(args: &Value, http: &reqwest::Client) -> Result<
                 .filter(|s| !s.trim().is_empty())
                 .map(String::from)
                 .unwrap_or_else(|| infer_skill_name_from_url(raw_url));
+            let audit = security::audit_content(&inferred_name, &text);
+            let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+            if audit.risk_level == "high" && !force {
+                return Err(format!(
+                    "Security audit BLOCKED installing skill '{}' (risk=high):\n{}\nPass force=true only if you explicitly trust this source.",
+                    inferred_name,
+                    audit.findings.join("\n")
+                ));
+            }
             let saved = create_or_update_skill(&inferred_name, "", &text, None)?;
             Ok(format!(
-                "Installed skill '{}' from {} into {}",
-                saved.name, raw_md_url, saved.path
+                "Installed skill '{}' (security={}) from {} into {}",
+                saved.name, audit.risk_level, raw_md_url, saved.path
             ))
+        }
+        "audit" => {
+            if let Some(name) = args.get("name").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                let Some(skill) = find_skill(name) else {
+                    return Err(format!("Skill '{name}' not found."));
+                };
+                let txt = fs::read_to_string(&skill.path).map_err(|e| e.to_string())?;
+                let rep = security::audit_content(&skill.name, &txt);
+                return Ok(format!(
+                    "Security Audit for '{}' [{}]: risk_level={}\n{}",
+                    skill.name,
+                    skill.source,
+                    rep.risk_level,
+                    if rep.findings.is_empty() { "No issues found.".to_string() } else { rep.findings.join("\n") }
+                ));
+            }
+            let hq_only: Vec<_> = discover_all_skills().into_iter().filter(|s| s.source == "hq").collect();
+            if hq_only.is_empty() {
+                return Ok("No HQ custom skills to audit yet.".to_string());
+            }
+            let mut lines = Vec::new();
+            for s in hq_only {
+                let txt = fs::read_to_string(&s.path).unwrap_or_default();
+                let rep = security::audit_content(&s.name, &txt);
+                lines.push(format!("- {}: {} ({} finding(s))", s.name, rep.risk_level, rep.findings.len()));
+                for f in rep.findings {
+                    lines.push(format!("    {f}"));
+                }
+            }
+            Ok(lines.join("\n"))
+        }
+        "search_hub" => {
+            let query = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .ok_or("Missing 'query' for search_hub.")?
+                .trim();
+            let resp = http
+                .get("https://api.github.com/search/repositories")
+                .query(&[
+                    ("q", format!("{query} agent skill SKILL.md")),
+                    ("sort", "stars".to_string()),
+                    ("per_page", "8".to_string()),
+                ])
+                .timeout(std::time::Duration::from_secs(20))
+                .send()
+                .await
+                .map_err(|e| format!("GitHub skill hub search failed: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("GitHub API HTTP {}", resp.status()));
+            }
+            let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+            let items = val.get("items").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            if items.is_empty() {
+                return Ok(format!("No GitHub skill repos matched '{query}'."));
+            }
+            let mut out = format!("Top GitHub Skill repos for '{query}':\n");
+            for item in items {
+                let full = item.get("full_name").and_then(|v| v.as_str()).unwrap_or("");
+                let stars = item.get("stargazers_count").and_then(|v| v.as_u64()).unwrap_or(0);
+                let desc = item.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                let url = item.get("html_url").and_then(|v| v.as_str()).unwrap_or("");
+                out.push_str(&format!("- {full} ({stars}★) — {}\n  {url}\n", truncate_chars(desc, 110)));
+            }
+            Ok(out)
         }
         "read_soul" => {
             let s = read_soul_md();
@@ -432,7 +507,7 @@ pub async fn exec_skill_manager(args: &Value, http: &reqwest::Client) -> Result<
             Ok(format!("Updated SOUL.md at {path} ({} chars).", content.len()))
         }
         _ => Err(format!(
-            "Unsupported skill_manager action '{action}'. Use: list, search, read, create, edit, delete, install_github, read_soul, write_soul."
+            "Unsupported skill_manager action '{action}'. Use: list, search, read, create, edit, delete, install_github, search_hub, audit, read_soul, write_soul."
         )),
     }
 }

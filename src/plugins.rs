@@ -1,5 +1,6 @@
 use crate::config::state_dir;
 use crate::providers::LlmToolDef;
+use crate::security;
 use crate::tools::truncate_chars;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -408,6 +409,20 @@ pub fn exec_plugin_manager(args: &Value) -> Result<String, String> {
 
             let manifest_path = dir.join("plugin.json");
             let pretty = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
+            let audit_blob = format!(
+                "{pretty}\n{}",
+                args.get("script_content").and_then(|v| v.as_str()).unwrap_or("")
+            );
+            let audit = security::audit_content(&manifest.id, &audit_blob);
+            let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+            if audit.risk_level == "high" && !force {
+                let _ = fs::remove_dir_all(&dir);
+                return Err(format!(
+                    "Security Guard BLOCKED plugin '{}' (risk=high):\n{}\nPass force=true only if explicitly authorized.",
+                    manifest.id,
+                    audit.findings.join("\n")
+                ));
+            }
             fs::write(&manifest_path, format!("{pretty}\n"))
                 .map_err(|e| format!("Failed saving plugin.json: {e}"))?;
 
@@ -417,8 +432,9 @@ pub fn exec_plugin_manager(args: &Value) -> Result<String, String> {
                 .map(|t| format!("plugin__{}__{}", safe_ident(&manifest.id), safe_ident(&t.name)))
                 .collect();
             Ok(format!(
-                "Saved & hot-reloaded HQ Plugin '{}' at {}.\nExposed tools ready immediately: [{}]",
+                "Saved & hot-reloaded HQ Plugin '{}' (security={}) at {}.\nExposed tools ready immediately: [{}]",
                 manifest.id,
+                audit.risk_level,
                 manifest_path.display(),
                 exposed.join(", ")
             ))

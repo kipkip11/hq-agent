@@ -1,8 +1,13 @@
+use crate::bridge;
+use crate::browser::BrowserManager;
+use crate::config::HqAgentConfig;
 use crate::desktop;
 use crate::mcp::McpManager;
+use crate::media;
 use crate::plugins;
 use crate::process_mgr::ProcessManager;
 use crate::providers::{LlmImageAttachment, LlmToolDef};
+use crate::py_worker;
 use crate::scheduler;
 use crate::skills;
 use crate::storage::Storage;
@@ -188,17 +193,84 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
         },
         LlmToolDef {
             name: "skill_manager".to_string(),
-            description: "Self-learning Skill Studio across hq_skills, ~/.agents/skills, and ~/.hermes/skills (450+ skills): list, search, read, create, edit, delete, install_github, read_soul, write_soul.".to_string(),
+            description: "Self-learning Skill Studio across hq_skills, ~/.agents/skills, and ~/.hermes/skills (490+ skills): list, search, read, create, edit, delete, install_github, search_hub, audit, read_soul, write_soul.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["list", "search", "read", "create", "edit", "delete", "install_github", "read_soul", "write_soul"] },
+                    "action": { "type": "string", "enum": ["list", "search", "read", "create", "edit", "delete", "install_github", "search_hub", "audit", "read_soul", "write_soul"] },
                     "name": { "type": "string", "description": "Skill slug/name" },
-                    "query": { "type": "string", "description": "Search keyword (for search)" },
+                    "query": { "type": "string", "description": "Search keyword (for search / search_hub)" },
                     "source": { "type": "string", "description": "Optional filter: hq, agents, hermes (for list)" },
                     "description": { "type": "string", "description": "Short skill description (for create/edit)" },
                     "content": { "type": "string", "description": "Full Markdown SKILL.md instructions (or SOUL.md text)" },
-                    "url": { "type": "string", "description": "GitHub repo or raw SKILL.md URL (for install_github)" }
+                    "url": { "type": "string", "description": "GitHub repo or raw SKILL.md URL (for install_github)" },
+                    "force": { "type": "boolean", "description": "Override security audit warning if explicitly trusted" }
+                },
+                "required": ["action"]
+            }),
+        },
+        LlmToolDef {
+            name: "browser_control".to_string(),
+            description: "Control real Chrome/Edge browser via native Rust CDP WebSocket (zero Playwright bloat): open, navigate, snapshot_dom (numbered interactive elements), click, type, extract_text, eval_js, screenshot (fed directly to Vision), tabs, close.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["open", "navigate", "snapshot_dom", "click", "type", "extract_text", "eval_js", "screenshot", "tabs", "close"] },
+                    "url": { "type": "string", "description": "Target URL (for open/navigate)" },
+                    "index": { "type": "integer", "description": "Element index from snapshot_dom (for click/type)" },
+                    "selector": { "type": "string", "description": "CSS selector (for click/type/extract_text)" },
+                    "text": { "type": "string", "description": "Text to type into input (for type)" },
+                    "submit": { "type": "boolean", "description": "Submit form / press Enter after typing" },
+                    "expression": { "type": "string", "description": "JavaScript expression to evaluate (for eval_js)" },
+                    "headed": { "type": "boolean", "description": "Show visible browser window instead of headless (default false)" }
+                },
+                "required": ["action"]
+            }),
+        },
+        LlmToolDef {
+            name: "python_exec".to_string(),
+            description: "On-demand lightweight Python worker (reuses Gateway .venv with httpx, websockets, PIL, edge_tts, yaml; exits immediately -> 0 MB idle RAM). Ideal for data processing, CSV/JSON/Excel, charts, image editing, and Python scripts.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "code": { "type": "string", "description": "Python 3 source code to run" },
+                    "cwd": { "type": "string", "description": "Optional working directory" },
+                    "timeout_secs": { "type": "integer", "description": "Timeout in seconds (default 60, max 300)" },
+                    "install_packages": { "type": "array", "items": { "type": "string" }, "description": "Optional pip packages to install into isolated ~/.agent-command/hq_py_extras" }
+                },
+                "required": ["code"]
+            }),
+        },
+        LlmToolDef {
+            name: "media_generate".to_string(),
+            description: "Generate AI images (OpenAI-compatible /images/generations or fal.ai -> saved & returned to Vision), synthesize free Vietnamese/multilingual Neural TTS MP3 (edge_tts), or inspect images (PIL).".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["generate_image", "tts", "image_info"] },
+                    "prompt": { "type": "string", "description": "Image generation prompt (for generate_image)" },
+                    "provider": { "type": "string", "description": "Optional override: openai_compat or fal" },
+                    "model": { "type": "string", "description": "Optional image model (e.g. gpt-image-1, fal-ai/flux/schnell)" },
+                    "size": { "type": "string", "description": "Image size (default 1024x1024)" },
+                    "text": { "type": "string", "description": "Text to speak (for tts)" },
+                    "voice": { "type": "string", "description": "Edge Neural voice (default vi-VN-HoaiMyNeural)" },
+                    "output_path": { "type": "string", "description": "Optional output MP3 file path (for tts)" },
+                    "path": { "type": "string", "description": "Local image path (for image_info)" }
+                },
+                "required": ["action"]
+            }),
+        },
+        LlmToolDef {
+            name: "chat_bridge".to_string(),
+            description: "Send alerts/reports or inspect status of fault-tolerant Chat Bridges (Telegram Bot, Discord Webhook, Custom Webhook).".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["status", "send_telegram", "send_discord", "send_webhook"] },
+                    "text": { "type": "string", "description": "Message text to send" },
+                    "chat_id": { "type": "string", "description": "Optional Telegram chat_id (defaults to first allowed user)" },
+                    "url": { "type": "string", "description": "Optional Discord or Custom webhook URL override" },
+                    "payload": { "type": "object", "description": "Optional JSON payload (for send_webhook)" }
                 },
                 "required": ["action"]
             }),
@@ -263,6 +335,8 @@ pub fn tool_needs_permission(tool_name: &str) -> bool {
             | "edit_file"
             | "process_manage"
             | "desktop_control"
+            | "browser_control"
+            | "python_exec"
             | "plugin_manager"
     ) || tool_name.starts_with("plugin__")
 }
@@ -271,8 +345,8 @@ pub fn tool_kind(tool_name: &str) -> &'static str {
     match tool_name {
         "read_file" | "list_dir" | "search_files" | "memory_read" | "session_search" => "read",
         "write_file" | "edit_file" | "memory_write" | "skill_manager" | "plugin_manager" => "edit",
-        "run_command" | "process_manage" | "desktop_control" | "schedule_task" | "delegate_task" => "execute",
-        "web_fetch" | "web_search" => "fetch",
+        "run_command" | "process_manage" | "desktop_control" | "browser_control" | "python_exec" | "schedule_task" | "delegate_task" => "execute",
+        "web_fetch" | "web_search" | "media_generate" | "chat_bridge" => "fetch",
         _ => "other",
     }
 }
@@ -314,6 +388,24 @@ pub fn tool_display_title(tool_name: &str, args: &Value) -> String {
         "desktop_control" => {
             let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("status");
             format!("Desktop: {act}")
+        }
+        "browser_control" => {
+            let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("snapshot_dom");
+            let u = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            if u.is_empty() {
+                format!("Browser: {act}")
+            } else {
+                format!("Browser {act}: {}", truncate_chars(u, 48))
+            }
+        }
+        "python_exec" => "Python Worker".to_string(),
+        "media_generate" => {
+            let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("generate_image");
+            format!("Media: {act}")
+        }
+        "chat_bridge" => {
+            let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("status");
+            format!("Bridge: {act}")
         }
         "skill_manager" => {
             let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
@@ -403,6 +495,7 @@ pub async fn execute_tool(
     http: &reqwest::Client,
     mcp: &McpManager,
     procs: &ProcessManager,
+    browser: &BrowserManager,
 ) -> Result<String, String> {
     if name.starts_with("mcp__") {
         let out = mcp.call_tool(name, args.clone(), http).await?;
@@ -422,6 +515,15 @@ pub async fn execute_tool(
         "run_command" => exec_run_command(args, cwd).await,
         "process_manage" => procs.exec_tool(args, cwd).await,
         "desktop_control" => desktop::exec_desktop_control(args).await,
+        "browser_control" => {
+            let cfg = HqAgentConfig::load_or_create();
+            browser
+                .exec_tool(args, http, &cfg.browser.cdp_url, cfg.browser.cdp_port)
+                .await
+        }
+        "python_exec" => py_worker::exec_python_tool(args, cwd).await,
+        "media_generate" => media::exec_media_generate(args, http).await,
+        "chat_bridge" => bridge::exec_chat_bridge(args, http).await,
         "web_search" => desktop::exec_web_search(args, http).await,
         "web_fetch" => exec_web_fetch(args, http).await,
         "memory_read" => exec_memory_read(args, storage),
@@ -430,7 +532,7 @@ pub async fn execute_tool(
         "skill_manager" | "list_skills" => skills::exec_skill_manager(args, http).await,
         "plugin_manager" => plugins::exec_plugin_manager(args),
         "schedule_task" => scheduler::exec_schedule_task(args, cwd, storage),
-        "delegate_task" => Box::pin(subagent::run_subagent_task(args, cwd, storage, http, mcp, procs)).await,
+        "delegate_task" => Box::pin(subagent::run_subagent_task(args, cwd, storage, http, mcp, procs, browser)).await,
         _ => Err(format!("Unknown tool: {name}")),
     }?;
     Ok(truncate_chars(&raw_out, MAX_TOOL_OUTPUT_CHARS))

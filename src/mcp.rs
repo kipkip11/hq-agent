@@ -158,9 +158,34 @@ impl McpManager {
         srv: &McpServerConfig,
         http: &reqwest::Client,
     ) -> Result<McpHttpConn, String> {
+        let mut headers = srv.headers.clone();
+        // OAuth 2.0 Client Credentials flow for remote MCP servers when configured
+        if !srv.oauth_token_url.trim().is_empty()
+            && !srv.oauth_client_id.trim().is_empty()
+            && !headers.keys().any(|k| k.eq_ignore_ascii_case("authorization"))
+        {
+            if let Ok(resp) = http
+                .post(srv.oauth_token_url.trim())
+                .form(&[
+                    ("grant_type", "client_credentials"),
+                    ("client_id", srv.oauth_client_id.trim()),
+                    ("client_secret", srv.oauth_client_secret.trim()),
+                ])
+                .timeout(Duration::from_secs(15))
+                .send()
+                .await
+            {
+                if let Ok(tok_json) = resp.json::<Value>().await {
+                    if let Some(tok) = tok_json.get("access_token").and_then(|v| v.as_str()) {
+                        headers.insert("Authorization".to_string(), format!("Bearer {tok}"));
+                    }
+                }
+            }
+        }
+
         let mut conn = McpHttpConn {
             url: srv.url.trim().to_string(),
-            headers: srv.headers.clone(),
+            headers,
             session_id: None,
             next_id: AtomicU64::new(1),
             tools: Vec::new(),

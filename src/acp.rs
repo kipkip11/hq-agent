@@ -1,3 +1,5 @@
+use crate::bridge;
+use crate::browser::BrowserManager;
 use crate::config::HqAgentConfig;
 use crate::mcp::McpManager;
 use crate::plugins;
@@ -20,6 +22,7 @@ pub struct AcpServer {
     http: reqwest::Client,
     mcp: Arc<McpManager>,
     procs: Arc<ProcessManager>,
+    browser: Arc<BrowserManager>,
     stdout_tx: mpsc::UnboundedSender<String>,
     pending_client_reqs: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     next_server_req_id: Arc<AtomicU64>,
@@ -36,6 +39,7 @@ impl AcpServer {
             http,
             mcp: Arc::new(McpManager::new()),
             procs: Arc::new(ProcessManager::new()),
+            browser: Arc::new(BrowserManager::new()),
             stdout_tx,
             pending_client_reqs: Arc::new(Mutex::new(HashMap::new())),
             next_server_req_id: Arc::new(AtomicU64::new(100_000)),
@@ -165,6 +169,7 @@ impl AcpServer {
         let http = self.http.clone();
         let mcp = Arc::clone(&self.mcp);
         let procs = Arc::clone(&self.procs);
+        let browser = Arc::clone(&self.browser);
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
             ticker.tick().await; // skip immediate first tick
@@ -197,6 +202,7 @@ impl AcpServer {
                         &http,
                         &mcp,
                         &procs,
+                        &browser,
                     )
                     .await;
                     match res {
@@ -226,6 +232,13 @@ impl AcpServer {
 
     pub async fn run_stdio(self: Arc<Self>, mut stdout_rx: mpsc::UnboundedReceiver<String>) {
         let sched_handle = self.spawn_background_scheduler();
+        let tg_handle = bridge::spawn_telegram_bridge(
+            Arc::clone(&self.storage),
+            self.http.clone(),
+            Arc::clone(&self.mcp),
+            Arc::clone(&self.procs),
+            Arc::clone(&self.browser),
+        );
         let writer_handle = tokio::spawn(async move {
             let mut stdout = tokio::io::stdout();
             while let Some(line) = stdout_rx.recv().await {
@@ -459,6 +472,7 @@ impl AcpServer {
         }
 
         sched_handle.abort();
+        tg_handle.abort();
         drop(self.stdout_tx.clone());
         let _ = writer_handle.await;
     }
@@ -777,6 +791,7 @@ impl AcpServer {
                         &self.http,
                         &self.mcp,
                         &self.procs,
+                        &self.browser,
                     )
                     .await
                     {

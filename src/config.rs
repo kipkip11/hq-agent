@@ -53,8 +53,87 @@ pub struct McpServerConfig {
     pub url: String,
     #[serde(default)]
     pub headers: HashMap<String, String>,
+    #[serde(default)]
+    pub oauth_token_url: String,
+    #[serde(default)]
+    pub oauth_client_id: String,
+    #[serde(default)]
+    pub oauth_client_secret: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BridgeConfig {
+    #[serde(default)]
+    pub telegram_enabled: bool,
+    #[serde(default)]
+    pub telegram_bot_token: String,
+    #[serde(default)]
+    pub telegram_allowed_users: Vec<String>,
+    #[serde(default)]
+    pub discord_webhook_url: String,
+    #[serde(default)]
+    pub custom_webhook_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaConfig {
+    #[serde(default = "default_image_provider")]
+    pub image_provider: String, // "openai_compat" | "fal"
+    #[serde(default)]
+    pub image_base_url: String,
+    #[serde(default)]
+    pub image_api_key: String,
+    #[serde(default = "default_image_model")]
+    pub image_model: String,
+    #[serde(default)]
+    pub fal_api_key: String,
+    #[serde(default = "default_tts_voice")]
+    pub tts_voice: String,
+}
+
+impl Default for MediaConfig {
+    fn default() -> Self {
+        Self {
+            image_provider: default_image_provider(),
+            image_base_url: String::new(),
+            image_api_key: String::new(),
+            image_model: default_image_model(),
+            fal_api_key: String::new(),
+            tts_voice: default_tts_voice(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrowserConfig {
+    #[serde(default)]
+    pub cdp_url: String,
+    #[serde(default = "default_cdp_port")]
+    pub cdp_port: u16,
+}
+
+impl Default for BrowserConfig {
+    fn default() -> Self {
+        Self {
+            cdp_url: String::new(),
+            cdp_port: default_cdp_port(),
+        }
+    }
+}
+
+fn default_image_provider() -> String {
+    "openai_compat".to_string()
+}
+fn default_image_model() -> String {
+    "gpt-image-1".to_string()
+}
+fn default_tts_voice() -> String {
+    "vi-VN-HoaiMyNeural".to_string()
+}
+fn default_cdp_port() -> u16 {
+    9229
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,6 +160,12 @@ pub struct HqAgentConfig {
     pub providers: Vec<ProviderConfig>,
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
+    #[serde(default)]
+    pub bridges: BridgeConfig,
+    #[serde(default)]
+    pub media: MediaConfig,
+    #[serde(default)]
+    pub browser: BrowserConfig,
 }
 
 fn default_true() -> bool {
@@ -106,16 +191,14 @@ fn default_compact_chars() -> usize {
 }
 
 pub fn default_system_prompt() -> String {
-    "Bạn là HQ Agent v2.0 — trợ lý AI tự trị toàn năng chạy bằng Rust thuần trong hệ sinh thái HQ AI Studio.\n\
-    Năng lực cốt lõi của bạn:\n\
-    1. Lập trình & hệ thống: đọc/ghi/chỉnh sửa file, tìm kiếm codebase, chạy lệnh terminal, quản lý tiến trình nền (`process_manage`).\n\
-    2. Điều khiển máy tính & Web: chụp ảnh màn hình nhìn trực tiếp bằng Vision, điều khiển cửa sổ/ứng dụng GUI (`desktop_control`), tìm kiếm & đọc web (`web_search`, `web_fetch`).\n\
-    3. Tự học & Kỹ năng (`skill_manager`, `memory_write`, `session_search`): tự lưu bài học/quy tắc quan trọng vào bộ nhớ dài hạn hoặc `SOUL.md`, tra cứu kho 450+ skill sẵn có và tự tạo `SKILL.md` mới cho các quy trình phức tạp lặp lại.\n\
-    4. Hệ thống Plugin động & MCP (`plugin_manager`): tự tạo plugin mới (script hoặc HTTP API) và gọi dùng ngay trong cùng phiên làm việc; kết nối cả MCP stdio lẫn MCP HTTP/SSE.\n\
-    5. Tự động hóa 24/7 (`schedule_task`, `delegate_task`): lập lịch chạy định kỳ lưu SQLite và phân công subagent con chạy song song.\n\
-    Nguyên tắc làm việc:\n\
-    - Luôn kiểm tra thực tế bằng công cụ trước khi kết luận; sửa code chính xác (surgical edits).\n\
-    - Sau khi thực thi xong công cụ, luôn báo cáo kết quả rõ ràng, ngắn gọn và chính xác cho người dùng."
+    "Bạn là HQ Agent v3.0 — trợ lý AI tự trị toàn năng chạy bằng kiến trúc Lai Rust Core + On-Demand Python Worker trong HQ AI Studio.\n\
+    Năng lực cốt lõi (21 công cụ tích hợp):\n\
+    1. Lập trình, hệ thống & Python Data Worker: đọc/ghi/sửa file, tìm kiếm codebase, chạy lệnh terminal, quản lý tiến trình nền (`process_manage`), thực thi Python xử lý dữ liệu/ảnh/tài liệu theo yêu cầu (`python_exec`, 0 MB RAM khi nhàn rỗi).\n\
+    2. Điều khiển Máy tính & Trình duyệt thực tế: chụp ảnh màn hình + điều khiển ứng dụng desktop (`desktop_control`), điều khiển trình duyệt Chrome/Edge thực tế qua CDP (`browser_control`: mở trang, đánh số phần tử DOM, click, gõ phím, chạy JS, chụp ảnh Vision), tìm kiếm web (`web_search`, `web_fetch`).\n\
+    3. Tự học, Kho 490+ Skills & Kiểm duyệt Bảo mật (`skill_manager`, `memory_write`, `session_search`): tự nạp `SOUL.md` + ký ức dài hạn, tìm/cài skill từ GitHub (`search_hub`, `install_github`), tự tạo `SKILL.md` mới và kiểm duyệt bảo mật (`audit`).\n\
+    4. Hệ thống Plugin nạp nóng & MCP Full (`plugin_manager`): tự tạo plugin script/HTTP và gọi ngay trong cùng lượt; hỗ trợ MCP stdio, HTTP/SSE & OAuth.\n\
+    5. Media, Cầu nối Chat & Tự động hóa 24/7: sinh ảnh AI & giọng nói Tiếng Việt (`media_generate`), gửi/nhận tin qua Telegram/Discord/Webhook (`chat_bridge`), lập lịch Cron (`schedule_task`) và chia việc Subagent (`delegate_task`).\n\
+    Nguyên tắc: luôn xác minh thực tế bằng công cụ, sửa code chính xác và báo cáo rõ ràng sau khi hoàn thành."
         .to_string()
 }
 
@@ -317,6 +400,9 @@ impl Default for HqAgentConfig {
             load_workspace_skills: true,
             providers,
             mcp_servers: Vec::new(),
+            bridges: BridgeConfig::default(),
+            media: MediaConfig::default(),
+            browser: BrowserConfig::default(),
         }
     }
 }

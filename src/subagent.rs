@@ -1,3 +1,4 @@
+use crate::browser::BrowserManager;
 use crate::config::HqAgentConfig;
 use crate::mcp::McpManager;
 use crate::process_mgr::ProcessManager;
@@ -16,6 +17,7 @@ pub async fn run_subagent_task(
     http: &reqwest::Client,
     mcp: &McpManager,
     procs: &ProcessManager,
+    browser: &BrowserManager,
 ) -> Result<String, String> {
     let task = args
         .get("task")
@@ -112,7 +114,7 @@ pub async fn run_subagent_task(
         }
 
         for tc in &turn.tool_calls {
-            let out = match tools::execute_tool(&tc.name, &tc.arguments, cwd, storage, http, mcp, procs).await {
+            let out = match tools::execute_tool(&tc.name, &tc.arguments, cwd, storage, http, mcp, procs, browser).await {
                 Ok(s) => s,
                 Err(e) => format!("Tool error: {e}"),
             };

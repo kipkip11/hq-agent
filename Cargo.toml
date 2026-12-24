@@ -1,8 +1,8 @@
 [package]
 name = "hq-agent"
-version = "2.0.0"
+version = "3.0.0"
 edition = "2021"
-description = "Ultra-lightweight pure-Rust autonomous AI Agent v2.0 (ACP v1, Custom API, Desktop Control, Self-Learning Skills, Dynamic Plugins, MCP stdio/HTTP, Cron & Subagents)"
+description = "Ultra-lightweight Hybrid Rust + On-Demand Python autonomous AI Agent v3.0 (ACP v1, Custom API, Browser CDP, Desktop Vision, Chat Bridges, Media/TTS, Dynamic Plugins, Self-Learning Skills, Security Guard, MCP OAuth/HTTP & Cron)"
 license = "MIT"
 
 [[bin]]
@@ -20,6 +20,7 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "process", "sync", "time", "fs"] }
+tokio-tungstenite = "0.24"
 uuid = { version = "1", features = ["v4"] }
 walkdir = "2"
 

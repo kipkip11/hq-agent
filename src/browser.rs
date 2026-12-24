@@ -1,0 +1,504 @@
+use crate::config::state_dir;
+use crate::tools::truncate_chars;
+use base64::Engine;
+use chrono::Utc;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use std::fs;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::process::{Child, Command};
+use tokio::sync::Mutex;
+use tokio::time::{sleep, timeout, Duration};
+use tokio_tungstenite::tungstenite::Message;
+
+pub struct BrowserManager {
+    child: Mutex<Option<Child>>,
+    cdp_port: AtomicU64,
+    cmd_id: AtomicU64,
+}
+
+impl BrowserManager {
+    pub fn new() -> Self {
+        Self {
+            child: Mutex::new(None),
+            cdp_port: AtomicU64::new(9229),
+            cmd_id: AtomicU64::new(1),
+        }
+    }
+
+    fn find_browser_binary() -> Option<String> {
+        #[cfg(target_os = "macos")]
+        let candidates = [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/BrowserOS.app/Contents/MacOS/BrowserOS",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        ];
+        #[cfg(target_os = "windows")]
+        let candidates = [
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
+        ];
+        #[cfg(target_os = "linux")]
+        let candidates = [
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+            "/usr/bin/microsoft-edge",
+        ];
+
+        for c in candidates {
+            if std::path::Path::new(c).is_file() {
+                return Some(c.to_string());
+            }
+        }
+        if let Ok(path_var) = std::env::var("PATH") {
+            let names = if cfg!(windows) {
+                &["chrome.exe", "msedge.exe"][..]
+            } else {
+                &["google-chrome", "chromium", "chromium-browser", "microsoft-edge"][..]
+            };
+            for dir in std::env::split_paths(&path_var) {
+                for n in names {
+                    let p = dir.join(n);
+                    if p.is_file() {
+                        return Some(p.display().to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn base_cdp_url(&self, custom_url: &str) -> String {
+        let trimmed = custom_url.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+        format!("http://127.0.0.1:{}", self.cdp_port.load(Ordering::SeqCst))
+    }
+
+    async fn is_cdp_alive(&self, http: &reqwest::Client, base_url: &str) -> bool {
+        http.get(format!("{base_url}/json/version"))
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .map(|r| r.status().is_success())
+            .unwrap_or(false)
+    }
+
+    async fn ensure_browser(
+        &self,
+        http: &reqwest::Client,
+        custom_cdp_url: &str,
+        headed: bool,
+    ) -> Result<String, String> {
+        let base_url = self.base_cdp_url(custom_cdp_url);
+        if self.is_cdp_alive(http, &base_url).await {
+            return Ok(base_url);
+        }
+        if !custom_cdp_url.trim().is_empty() {
+            return Err(format!(
+                "Custom CDP URL '{}' is not responding. Start Chrome/BrowserOS with remote debugging enabled.",
+                base_url
+            ));
+        }
+
+        let Some(bin) = Self::find_browser_binary() else {
+            return Err("No Chrome/Edge/Chromium binary found on this machine.".to_string());
+        };
+
+        let port = self.cdp_port.load(Ordering::SeqCst);
+        let profile_dir = state_dir().join("hq_browser_profile");
+        let _ = fs::create_dir_all(&profile_dir);
+
+        let mut guard = self.child.lock().await;
+        if let Some(ch) = guard.as_mut() {
+            if let Ok(None) = ch.try_wait() {
+                if self.is_cdp_alive(http, &base_url).await {
+                    return Ok(base_url);
+                }
+            }
+        }
+
+        let mut cmd = Command::new(&bin);
+        cmd.arg(format!("--remote-debugging-port={port}"))
+            .arg(format!("--user-data-dir={}", profile_dir.display()))
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .arg("--disable-gpu")
+            .arg("--window-size=1280,860");
+        if !headed {
+            cmd.arg("--headless=new");
+        }
+        cmd.arg("about:blank")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed launching browser '{bin}': {e}"))?;
+        *guard = Some(child);
+        drop(guard);
+
+        for _ in 0..25 {
+            sleep(Duration::from_millis(250)).await;
+            if self.is_cdp_alive(http, &base_url).await {
+                return Ok(base_url);
+            }
+        }
+        Err(format!("Browser launched ('{bin}') but CDP did not become ready on {base_url}."))
+    }
+
+    async fn active_page_ws(&self, http: &reqwest::Client, base_url: &str) -> Result<(String, String, String), String> {
+        let resp = http
+            .get(format!("{base_url}/json/list"))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .map_err(|e| format!("CDP /json/list failed: {e}"))?;
+        let tabs: Vec<Value> = resp.json().await.map_err(|e| format!("Invalid /json/list JSON: {e}"))?;
+        for t in &tabs {
+            if t.get("type").and_then(|v| v.as_str()) == Some("page") {
+                if let Some(ws) = t.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) {
+                    let title = t.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let url = t.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    return Ok((ws.to_string(), title, url));
+                }
+            }
+        }
+        // Create a fresh tab if none exist
+        let created = http
+            .put(format!("{base_url}/json/new?about:blank"))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .map_err(|e| format!("CDP /json/new failed: {e}"))?
+            .json::<Value>()
+            .await
+            .map_err(|e| e.to_string())?;
+        let ws = created
+            .get("webSocketDebuggerUrl")
+            .and_then(|v| v.as_str())
+            .ok_or("CDP tab has no webSocketDebuggerUrl")?;
+        Ok((ws.to_string(), String::new(), "about:blank".to_string()))
+    }
+
+    async fn cdp_call(&self, ws_url: &str, method: &str, params: Value) -> Result<Value, String> {
+        let (mut ws, _) = timeout(
+            Duration::from_secs(10),
+            tokio_tungstenite::connect_async(ws_url),
+        )
+        .await
+        .map_err(|_| "CDP WebSocket connect timed out")?
+        .map_err(|e| format!("CDP WebSocket error: {e}"))?;
+
+        let id = self.cmd_id.fetch_add(1, Ordering::SeqCst);
+        let req = json!({
+            "id": id,
+            "method": method,
+            "params": params
+        });
+        ws.send(Message::Text(req.to_string().into()))
+            .await
+            .map_err(|e| format!("CDP send failed: {e}"))?;
+
+        let result = timeout(Duration::from_secs(25), async {
+            while let Some(msg_res) = ws.next().await {
+                let msg = msg_res.map_err(|e| format!("CDP read error: {e}"))?;
+                if let Message::Text(txt) = msg {
+                    if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                        if v.get("id").and_then(|x| x.as_u64()) == Some(id) {
+                            if let Some(err) = v.get("error") {
+                                return Err(format!("CDP {method} error: {err}"));
+                            }
+                            return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+                        }
+                    }
+                }
+            }
+            Err("CDP WebSocket closed before response".to_string())
+        })
+        .await
+        .map_err(|_| format!("CDP '{method}' timed out"))??;
+
+        let _ = ws.close(None).await;
+        Ok(result)
+    }
+
+    async fn eval_js(&self, ws_url: &str, expr: &str) -> Result<Value, String> {
+        let res = self
+            .cdp_call(
+                ws_url,
+                "Runtime.evaluate",
+                json!({
+                    "expression": expr,
+                    "returnByValue": true,
+                    "awaitPromise": true
+                }),
+            )
+            .await?;
+        if let Some(exc) = res.get("exceptionDetails") {
+            let msg = exc
+                .pointer("/exception/description")
+                .or_else(|| exc.get("text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("JS evaluation error");
+            return Err(msg.to_string());
+        }
+        Ok(res.pointer("/result/value").cloned().unwrap_or(Value::Null))
+    }
+
+    pub async fn exec_tool(
+        &self,
+        args: &Value,
+        http: &reqwest::Client,
+        custom_cdp_url: &str,
+        default_port: u16,
+    ) -> Result<String, String> {
+        if default_port >= 1024 {
+            self.cdp_port.store(default_port as u64, Ordering::SeqCst);
+        }
+        let action = args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("snapshot_dom")
+            .trim()
+            .to_lowercase();
+        let headed = args.get("headed").and_then(|v| v.as_bool()).unwrap_or(false);
+
+        if action == "close" {
+            let mut guard = self.child.lock().await;
+            if let Some(mut ch) = guard.take() {
+                let _ = ch.kill().await;
+                return Ok("Closed managed headless browser.".to_string());
+            }
+            return Ok("No managed browser process was running.".to_string());
+        }
+
+        let base_url = self.ensure_browser(http, custom_cdp_url, headed).await?;
+
+        if action == "tabs" {
+            let tabs: Vec<Value> = http
+                .get(format!("{base_url}/json/list"))
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?
+                .json()
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut out = format!("Open browser tabs ({}):\n", tabs.len());
+            for (i, t) in tabs.iter().enumerate() {
+                if t.get("type").and_then(|v| v.as_str()) == Some("page") {
+                    out.push_str(&format!(
+                        "- [{}] {} ({})\n",
+                        i + 1,
+                        t.get("title").and_then(|v| v.as_str()).unwrap_or("Untitled"),
+                        t.get("url").and_then(|v| v.as_str()).unwrap_or("")
+                    ));
+                }
+            }
+            return Ok(out);
+        }
+
+        let (ws_url, cur_title, cur_url) = self.active_page_ws(http, &base_url).await?;
+
+        match action.as_str() {
+            "open" | "navigate" => {
+                let url = args
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .ok_or("Missing 'url' for browser_control(navigate).")?
+                    .trim();
+                let wait_ms = args
+                    .get("wait_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1800)
+                    .clamp(300, 15000);
+                let _ = self.cdp_call(&ws_url, "Page.enable", json!({})).await;
+                let _ = self
+                    .cdp_call(&ws_url, "Page.navigate", json!({ "url": url }))
+                    .await?;
+                sleep(Duration::from_millis(wait_ms)).await;
+                let meta = self
+                    .eval_js(&ws_url, "JSON.stringify({title: document.title, url: location.href})")
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_str().map(String::from))
+                    .unwrap_or_default();
+                Ok(format!("Navigated to {url}.\nPage info: {meta}"))
+            }
+            "snapshot_dom" | "snapshot" => {
+                let js = r#"(() => {
+                    const els = Array.from(document.querySelectorAll('a,button,input,textarea,select,[role="button"],[onclick]'));
+                    const out = [];
+                    let idx = 1;
+                    for (const el of els) {
+                        const rect = el.getBoundingClientRect();
+                        if (rect.width === 0 && rect.height === 0) continue;
+                        el.setAttribute('data-hq-idx', String(idx));
+                        const tag = el.tagName.toLowerCase();
+                        const txt = (el.innerText || el.value || el.placeholder || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+                        const href = tag === 'a' ? (el.getAttribute('href') || '').slice(0, 90) : '';
+                        out.push(`[${idx}] <${tag}> ${txt}${href ? ' -> ' + href : ''}`);
+                        idx++;
+                        if (idx > 80) break;
+                    }
+                    return JSON.stringify({
+                        title: document.title,
+                        url: location.href,
+                        elements: out
+                    });
+                })()"#;
+                let raw = self.eval_js(&ws_url, js).await?;
+                let parsed: Value = raw
+                    .as_str()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_else(|| json!({"title": cur_title, "url": cur_url, "elements": []}));
+                let elems = parsed
+                    .get("elements")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default();
+                Ok(format!(
+                    "Page: {} ({})\nInteractive Elements (use click/type with index):\n{}",
+                    parsed.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+                    parsed.get("url").and_then(|v| v.as_str()).unwrap_or(""),
+                    if elems.is_empty() { "(no interactive elements)" } else { &elems }
+                ))
+            }
+            "click" => {
+                let sel = resolve_element_selector(args)?;
+                let js = format!(
+                    r#"(() => {{
+                        const el = document.querySelector({sel});
+                        if (!el) return 'NOT_FOUND';
+                        el.scrollIntoView({{block: 'center'}});
+                        el.click();
+                        return 'CLICKED: ' + el.tagName + ' ' + (el.innerText || '').trim().slice(0, 60);
+                    }})()"#,
+                    sel = serde_json::to_string(&sel).unwrap_or_else(|_| "\"\"".to_string())
+                );
+                let res = self.eval_js(&ws_url, &js).await?;
+                sleep(Duration::from_millis(600)).await;
+                Ok(res.as_str().unwrap_or("Clicked").to_string())
+            }
+            "type" => {
+                let sel = resolve_element_selector(args)?;
+                let text = args
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .ok_or("Missing 'text' for browser_control(type).")?;
+                let submit = args.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
+                let js = format!(
+                    r#"(() => {{
+                        const el = document.querySelector({sel});
+                        if (!el) return 'NOT_FOUND';
+                        el.focus();
+                        el.value = {val};
+                        el.dispatchEvent(new Event('input', {{bubbles: true}}));
+                        el.dispatchEvent(new Event('change', {{bubbles: true}}));
+                        if ({submit}) {{
+                            if (el.form) el.form.submit();
+                            else el.dispatchEvent(new KeyboardEvent('keydown', {{key: 'Enter', bubbles: true}}));
+                        }}
+                        return 'TYPED into ' + el.tagName;
+                    }})()"#,
+                    sel = serde_json::to_string(&sel).unwrap_or_else(|_| "\"\"".to_string()),
+                    val = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string()),
+                    submit = if submit { "true" } else { "false" }
+                );
+                let res = self.eval_js(&ws_url, &js).await?;
+                Ok(res.as_str().unwrap_or("Typed").to_string())
+            }
+            "extract_text" => {
+                let selector = args
+                    .get("selector")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("body");
+                let max_chars = args
+                    .get("max_chars")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n.clamp(500, 20_000) as usize)
+                    .unwrap_or(10_000);
+                let js = format!(
+                    "(() => {{ const el = document.querySelector({}); return el ? el.innerText : ''; }})()",
+                    serde_json::to_string(selector).unwrap_or_else(|_| "\"body\"".to_string())
+                );
+                let res = self.eval_js(&ws_url, &js).await?;
+                let txt = res.as_str().unwrap_or("");
+                Ok(format!(
+                    "URL: {cur_url}\nTitle: {cur_title}\n\n{}",
+                    truncate_chars(txt.trim(), max_chars)
+                ))
+            }
+            "eval_js" => {
+                let expr = args
+                    .get("expression")
+                    .and_then(|v| v.as_str())
+                    .ok_or("Missing 'expression' for eval_js.")?;
+                let res = self.eval_js(&ws_url, expr).await?;
+                Ok(truncate_chars(&res.to_string(), 16_000))
+            }
+            "screenshot" => {
+                let res = self
+                    .cdp_call(
+                        &ws_url,
+                        "Page.captureScreenshot",
+                        json!({ "format": "png" }),
+                    )
+                    .await?;
+                let b64 = res
+                    .get("data")
+                    .and_then(|v| v.as_str())
+                    .ok_or("CDP screenshot returned no data")?;
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .map_err(|e| format!("Decode screenshot base64 failed: {e}"))?;
+                let dir = state_dir().join("screenshots");
+                let _ = fs::create_dir_all(&dir);
+                let path: PathBuf =
+                    dir.join(format!("web_{}.png", Utc::now().format("%Y%m%d_%H%M%S")));
+                fs::write(&path, bytes).map_err(|e| format!("Save screenshot failed: {e}"))?;
+                Ok(format!(
+                    "Captured browser screenshot of {cur_url}.\n[HQ_VISION_IMAGE:{}]",
+                    path.display()
+                ))
+            }
+            _ => Err(format!(
+                "Unsupported browser_control action '{action}'. Use: open, navigate, snapshot_dom, click, type, extract_text, eval_js, screenshot, tabs, close."
+            )),
+        }
+    }
+}
+
+fn resolve_element_selector(args: &Value) -> Result<String, String> {
+    if let Some(idx) = args.get("index").and_then(|v| v.as_u64()) {
+        return Ok(format!("[data-hq-idx=\"{idx}\"]"));
+    }
+    if let Some(sel) = args.get("selector").and_then(|v| v.as_str()) {
+        if !sel.trim().is_empty() {
+            return Ok(sel.trim().to_string());
+        }
+    }
+    Err("Provide either 'index' (from snapshot_dom) or CSS 'selector'.".to_string())
+}
