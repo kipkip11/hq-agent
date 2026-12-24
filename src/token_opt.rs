@@ -33,7 +33,7 @@ pub const TOOL_GROUPS: &[ToolGroupSpec] = &[
             "desktop", "window", "cửa sổ", "màn hình", "screenshot", "chụp ảnh", "click", "bấm",
             "gõ phím", "hotkey", "phím tắt", "clipboard", "mở app", "open_app", "focus", "scroll",
             "system_info", "cpu", "ram", "process", "tiến trình", "windows", "macos", "ubuntu",
-            "gui", "ui automation", "accessibility",
+            "gui", "ui automation", "accessibility", "agent-desktop", "set_value", "snapshot",
         ],
     },
     ToolGroupSpec {
@@ -43,6 +43,7 @@ pub const TOOL_GROUPS: &[ToolGroupSpec] = &[
         keywords: &[
             "browser", "trình duyệt", "chrome", "edge", "http://", "https://", "website", "trang web",
             "tìm trên mạng", "search web", "lên mạng", "github.com", "crawl", "scrape", "snapshot_dom",
+            "scrapling", "css selector", "cào dữ liệu", "trích xuất web",
         ],
     },
     ToolGroupSpec {
@@ -53,6 +54,8 @@ pub const TOOL_GROUPS: &[ToolGroupSpec] = &[
             "báo cáo", "report", ".pdf", " pdf", ".docx", "word ", ".xlsx", "excel", ".pptx", "slide", "powerpoint",
             "chart", "biểu đồ", "phân tích dự án", "repomap", "repomix", "kiểm toán", "audit dự án",
             "tài liệu", "audio", ".mp3", ".wav", "whisper", "transcribe", "gỡ băng", "git_insights", "pack_context",
+            "graphify", "graph_map", "impact_trace", "blast radius", "đồ thị", "bán kính ảnh hưởng", "god node",
+            "kiến trúc dự án", "phụ thuộc", "codebase",
         ],
     },
     ToolGroupSpec {
@@ -79,7 +82,7 @@ pub const TOOL_GROUPS: &[ToolGroupSpec] = &[
         tools: &["skill_manager", "plugin_manager", "checkpoint_manager", "session_search"],
         keywords: &[
             "skill", "plugin", "soul", "checkpoint", "rollback", "khôi phục", "bảo mật", "security",
-            "session_search", "lịch sử", "nhớ lại", "tự học", "hub",
+            "session_search", "lịch sử", "nhớ lại", "tự học", "hub", "ponytail", "superpowers", "matt pocock",
         ],
     },
     ToolGroupSpec {

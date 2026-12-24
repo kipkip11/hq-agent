@@ -211,6 +211,30 @@ async fn run_cmd(program: &str, args: &[&str], timeout_secs: u64) -> Result<Stri
     Ok(truncate_chars(combined.trim(), 18_000))
 }
 
+/// Wrapper for `agent-desktop` CLI calls that automatically detects `STALE_REF` and guides
+/// immediate snapshot refresh instead of blindly retrying stale refs.
+async fn run_agent_desktop(ad_bin: &str, args: &[&str], timeout_secs: u64) -> Result<String, String> {
+    match run_cmd(ad_bin, args, timeout_secs).await {
+        Ok(out) => {
+            if out.contains("STALE_REF") {
+                return Err(format!(
+                    "agent-desktop returned STALE_REF — the UI changed. Call desktop_control(action='snapshot', app=...) to obtain fresh @snap:eN refs before retrying.\nRaw: {}",
+                    truncate_chars(&out, 600)
+                ));
+            }
+            Ok(out)
+        }
+        Err(err) => {
+            if err.contains("STALE_REF") {
+                return Err(format!(
+                    "agent-desktop STALE_REF: UI changed since last snapshot. Run desktop_control(action='snapshot', app=...) to refresh refs before retrying.\n{err}"
+                ));
+            }
+            Err(err)
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 async fn macos_mouse_action(action: &str, x: i64, y: i64, delta: i64) -> Result<String, String> {
     // Pure Quartz CGEvent via macOS system python3/swift or cliclick (zero external dependency fallback!)
@@ -355,11 +379,20 @@ pub async fn exec_desktop_control(args: &Value) -> Result<String, String> {
         }
         "snapshot" => {
             let app = args.get("app").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let interactive_only = args
+                .get("interactive_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             if let Some(ad) = find_binary(&["agent-desktop"]) {
-                if app.is_empty() {
-                    return run_cmd(&ad, &["snapshot"], 25).await;
+                let mut cli_args: Vec<&str> = vec!["snapshot"];
+                if !app.is_empty() {
+                    cli_args.push("--app");
+                    cli_args.push(app);
                 }
-                return run_cmd(&ad, &["snapshot", "--app", app], 25).await;
+                if interactive_only {
+                    cli_args.push("-i");
+                }
+                return run_agent_desktop(&ad, &cli_args, 25).await;
             }
             #[cfg(target_os = "windows")]
             {
@@ -476,7 +509,7 @@ pub async fn exec_desktop_control(args: &Value) -> Result<String, String> {
                 .and_then(|v| v.as_str())
                 .ok_or("Provide 'ref' (e.g. @snap:e5), UIA control 'target' name, or (x, y) coordinates.")?;
             if let Some(ad) = find_binary(&["agent-desktop"]) {
-                return run_cmd(&ad, &["click", target], 20).await;
+                return run_agent_desktop(&ad, &["click", target], 20).await;
             }
             #[cfg(target_os = "windows")]
             {
@@ -536,6 +569,22 @@ pub async fn exec_desktop_control(args: &Value) -> Result<String, String> {
                 };
             }
         }
+        "set_value" => {
+            let target = args
+                .get("ref")
+                .or_else(|| args.get("target"))
+                .and_then(|v| v.as_str())
+                .ok_or("Missing 'ref' (e.g. @snap:e5) for set_value.")?;
+            let text = args
+                .get("text")
+                .or_else(|| args.get("value"))
+                .and_then(|v| v.as_str())
+                .ok_or("Missing 'text' value for set_value.")?;
+            if let Some(ad) = find_binary(&["agent-desktop"]) {
+                return run_agent_desktop(&ad, &["set-value", target, text], 20).await;
+            }
+            return Err("set_value requires agent-desktop (macOS AX); use click + type on Windows/Linux.".to_string());
+        }
         "type" => {
             let text = args
                 .get("text")
@@ -544,7 +593,7 @@ pub async fn exec_desktop_control(args: &Value) -> Result<String, String> {
             let target = args.get("ref").and_then(|v| v.as_str()).unwrap_or("");
             if let Some(ad) = find_binary(&["agent-desktop"]) {
                 if !target.is_empty() {
-                    return run_cmd(&ad, &["type", target, text], 20).await;
+                    return run_agent_desktop(&ad, &["type", target, text], 20).await;
                 }
                 // For Unicode Vietnamese on macOS, clipboard paste is 100% lossless
                 if !text.is_ascii() {
@@ -553,7 +602,7 @@ pub async fn exec_desktop_control(args: &Value) -> Result<String, String> {
                         .await
                         .map(|_| format!("Typed Unicode text ({} chars) via clipboard paste.", text.chars().count()));
                 }
-                return run_cmd(&ad, &["type", text], 20).await;
+                return run_agent_desktop(&ad, &["type", text], 20).await;
             }
             #[cfg(target_os = "macos")]
             {
@@ -597,7 +646,7 @@ pub async fn exec_desktop_control(args: &Value) -> Result<String, String> {
                 .trim();
             if action == "press" {
                 if let Some(ad) = find_binary(&["agent-desktop"]) {
-                    return run_cmd(&ad, &["press", key], 15).await;
+                    return run_agent_desktop(&ad, &["press", key], 15).await;
                 }
             }
             #[cfg(target_os = "macos")]

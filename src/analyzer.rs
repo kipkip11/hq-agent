@@ -525,6 +525,315 @@ fn exec_pack_context(root: &Path, args: &Value) -> Result<String, String> {
     ))
 }
 
+struct CodeGraph {
+    nodes: Vec<String>,
+    edges: BTreeMap<String, Vec<String>>,     // file -> dependencies it imports
+    rev_edges: BTreeMap<String, Vec<String>>, // file -> dependents that import it
+}
+
+fn build_code_graph(root: &Path, max_files: usize) -> CodeGraph {
+    let files = collect_project_files(root, max_files.clamp(10, 1500));
+    let mut rel_files: Vec<String> = Vec::new();
+    let mut stem_to_files: HashMap<String, Vec<String>> = HashMap::new();
+    let mut rel_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for f in &files {
+        let Some(lang) = detect_lang(f) else { continue };
+        if matches!(
+            lang,
+            "Rust" | "Python" | "Dart/Flutter" | "TypeScript" | "JavaScript" | "Go" | "Swift" | "Kotlin" | "Java"
+        ) {
+            let rel = f
+                .strip_prefix(root)
+                .unwrap_or(f)
+                .display()
+                .to_string()
+                .replace('\\', "/");
+            if let Some(stem) = f.file_stem().and_then(|s| s.to_str()) {
+                let s_low = stem.to_lowercase();
+                if s_low != "index" && s_low != "mod" && s_low != "__init__" && s_low != "main" {
+                    stem_to_files.entry(s_low).or_default().push(rel.clone());
+                }
+            }
+            rel_set.insert(rel.clone());
+            rel_files.push(rel);
+        }
+    }
+
+    let re_rust_mod = Regex::new(r"(?m)^\s*(?:pub\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;").ok();
+    let re_rust_use = Regex::new(r"(?m)\b(?:crate|super)::([A-Za-z_][A-Za-z0-9_]*)").ok();
+    let re_py_imp = Regex::new(r"(?m)^\s*(?:from\s+\.?([A-Za-z0-9_\.]+)\s+import|import\s+([A-Za-z0-9_\.]+))").ok();
+    let re_js_imp = Regex::new(r#"(?m)(?:from\s+['"]([^'"]+)['"]|require\(\s*['"]([^'"]+)['"]\s*\)|import\s+['"]([^'"]+)['"])"#).ok();
+
+    let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut rev_edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for n in &rel_files {
+        edges.entry(n.clone()).or_default();
+        rev_edges.entry(n.clone()).or_default();
+    }
+
+    for rel in &rel_files {
+        let full = root.join(rel);
+        let Ok(meta) = fs::metadata(&full) else { continue };
+        if meta.len() > 256 * 1024 {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&full) else { continue };
+        let mut targets: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let parent_dir = Path::new(rel)
+            .parent()
+            .map(|p| p.display().to_string().replace('\\', "/"))
+            .unwrap_or_default();
+
+        let add_by_stem = |name: &str, out_targets: &mut std::collections::BTreeSet<String>| {
+            let clean = name.trim().to_lowercase();
+            if let Some(cands) = stem_to_files.get(&clean) {
+                for c in cands {
+                    if c != rel {
+                        out_targets.insert(c.clone());
+                    }
+                }
+            }
+        };
+
+        if rel.ends_with(".rs") {
+            if let Some(re) = &re_rust_mod {
+                for cap in re.captures_iter(&content) {
+                    add_by_stem(&cap[1], &mut targets);
+                }
+            }
+            if let Some(re) = &re_rust_use {
+                for cap in re.captures_iter(&content) {
+                    add_by_stem(&cap[1], &mut targets);
+                }
+            }
+        } else if rel.ends_with(".py") {
+            if let Some(re) = &re_py_imp {
+                for cap in re.captures_iter(&content) {
+                    let raw = cap.get(1).or_else(|| cap.get(2)).map(|m| m.as_str()).unwrap_or("");
+                    if let Some(last) = raw.split('.').last() {
+                        add_by_stem(last, &mut targets);
+                    }
+                }
+            }
+        } else if let Some(re) = &re_js_imp {
+            for cap in re.captures_iter(&content) {
+                let raw = cap
+                    .get(1)
+                    .or_else(|| cap.get(2))
+                    .or_else(|| cap.get(3))
+                    .map(|m| m.as_str())
+                    .unwrap_or("");
+                if raw.starts_with('.') {
+                    // Resolve relative path cleanly
+                    let norm = if parent_dir.is_empty() {
+                        raw.trim_start_matches("./").to_string()
+                    } else {
+                        format!("{parent_dir}/{}", raw.trim_start_matches("./"))
+                    };
+                    for ext in ["", ".ts", ".tsx", ".js", ".jsx", ".dart", "/index.ts", "/index.js"] {
+                        let cand = format!("{norm}{ext}");
+                        if rel_set.contains(&cand) && &cand != rel {
+                            targets.insert(cand);
+                        }
+                    }
+                }
+                if let Some(last_seg) = raw.rsplit('/').next() {
+                    let stem = last_seg
+                        .split('.')
+                        .next()
+                        .unwrap_or(last_seg);
+                    add_by_stem(stem, &mut targets);
+                }
+            }
+        }
+
+        for t in targets {
+            edges.entry(rel.clone()).or_default().push(t.clone());
+            rev_edges.entry(t).or_default().push(rel.clone());
+        }
+    }
+
+    CodeGraph {
+        nodes: rel_files,
+        edges,
+        rev_edges,
+    }
+}
+
+fn exec_graph_map(root: &Path, max_files: usize) -> Result<String, String> {
+    let mut out = format!("# Code Knowledge Graph (Graphify-Style): {}\n\n", root.display());
+
+    // 1. Surface existing Graphify CLI output immediately if present
+    let graphify_report = root.join("graphify-out").join("GRAPH_REPORT.md");
+    if graphify_report.is_file() {
+        if let Ok(txt) = fs::read_to_string(&graphify_report) {
+            out.push_str("## Existing `graphify-out/GRAPH_REPORT.md` Detected\n");
+            out.push_str(&truncate_chars(txt.trim(), 3500));
+            out.push_str("\n\n---\n\n");
+        }
+    }
+
+    // 2. Deterministic Pure-Rust Dependency Graph (0ms, works on macOS/Windows/Ubuntu offline)
+    let g = build_code_graph(root, max_files);
+    let total_edges: usize = g.edges.values().map(|v| v.len()).sum();
+
+    let mut god_nodes: Vec<(&String, usize, usize)> = g
+        .nodes
+        .iter()
+        .map(|n| {
+            let in_d = g.rev_edges.get(n).map(|v| v.len()).unwrap_or(0);
+            let out_d = g.edges.get(n).map(|v| v.len()).unwrap_or(0);
+            (n, in_d, out_d)
+        })
+        .collect();
+    god_nodes.sort_by(|a, b| (b.1 + b.2).cmp(&(a.1 + a.2)).then(b.1.cmp(&a.1)));
+
+    // Community clustering by module/folder
+    let mut communities: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for n in &g.nodes {
+        let comm = n
+            .split('/')
+            .take(2)
+            .collect::<Vec<_>>()
+            .join("/");
+        let comm_key = if n.contains('/') {
+            Path::new(n)
+                .parent()
+                .map(|p| p.display().to_string())
+                .unwrap_or(comm)
+        } else {
+            "(root)".to_string()
+        };
+        let entry = communities.entry(comm_key).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 += g.edges.get(n).map(|v| v.len()).unwrap_or(0);
+    }
+
+    // Detect direct 2-node dependency cycles (A <-> B)
+    let mut cycles: Vec<(String, String)> = Vec::new();
+    for (a, deps) in &g.edges {
+        for b in deps {
+            if a < b {
+                if let Some(b_deps) = g.edges.get(b) {
+                    if b_deps.contains(a) {
+                        cycles.push((a.clone(), b.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    out.push_str(&format!(
+        "- **Code Nodes**: {} | **Directed Import/Module Edges**: {} | **Communities**: {} | **2-Node Cycles**: {}\n\n",
+        g.nodes.len(),
+        total_edges,
+        communities.len(),
+        cycles.len()
+    ));
+
+    out.push_str("## God Nodes (Highest Architectural Coupling)\n| File | Dependents (In) | Dependencies (Out) | Degree |\n|---|---:|---:|---:|\n");
+    for (n, ind, outd) in god_nodes.iter().take(15) {
+        if *ind + *outd == 0 {
+            continue;
+        }
+        out.push_str(&format!("| `{n}` | {ind} | {outd} | {} |\n", ind + outd));
+    }
+
+    out.push_str("\n## Module Communities\n");
+    let mut comm_vec: Vec<_> = communities.into_iter().collect();
+    comm_vec.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+    for (c, (files_cnt, edge_cnt)) in comm_vec.into_iter().take(15) {
+        out.push_str(&format!("- **`{c}`**: {files_cnt} files, {edge_cnt} outgoing edges\n"));
+    }
+
+    if !cycles.is_empty() {
+        out.push_str("\n## Circular Dependencies Detected\n");
+        for (a, b) in cycles.iter().take(12) {
+            out.push_str(&format!("- `{a}` ⇄ `{b}`\n"));
+        }
+    }
+
+    out.push_str("\n> Tip: Run `project_analyzer(action='impact_trace', target='<file_or_module>')` before editing any God Node to inspect its exact 3-hop Blast Radius.\n");
+    Ok(truncate_chars(&out, 18_000))
+}
+
+fn exec_impact_trace(root: &Path, target: &str) -> Result<String, String> {
+    let needle = target.trim().to_lowercase();
+    if needle.is_empty() {
+        return Err("Missing 'target' (file path or module name) for impact_trace.".to_string());
+    }
+    let g = build_code_graph(root, 1200);
+    let matched: Vec<String> = g
+        .nodes
+        .iter()
+        .filter(|n| n.to_lowercase() == needle || n.to_lowercase().contains(&needle))
+        .cloned()
+        .collect();
+    if matched.is_empty() {
+        return Err(format!(
+            "No code node matched '{target}' in {} ({} files indexed).",
+            root.display(),
+            g.nodes.len()
+        ));
+    }
+
+    let focus = matched
+        .iter()
+        .min_by_key(|n| n.len())
+        .cloned()
+        .unwrap_or_else(|| matched[0].clone());
+
+    // BFS upstream dependents (Blast Radius up to depth 3)
+    let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut queue: std::collections::VecDeque<(String, usize)> = std::collections::VecDeque::new();
+    let mut by_hop: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    visited.insert(focus.clone());
+    queue.push_back((focus.clone(), 0));
+    while let Some((cur, depth)) = queue.pop_front() {
+        if depth >= 3 {
+            continue;
+        }
+        if let Some(parents) = g.rev_edges.get(&cur) {
+            for p in parents {
+                if visited.insert(p.clone()) {
+                    by_hop.entry(depth + 1).or_default().push(p.clone());
+                    queue.push_back((p.clone(), depth + 1));
+                }
+            }
+        }
+    }
+
+    let direct_deps = g.edges.get(&focus).cloned().unwrap_or_default();
+    let total_blast: usize = by_hop.values().map(|v| v.len()).sum();
+    let risk = match total_blast {
+        0..=2 => "LOW (isolated change)",
+        3..=7 => "MEDIUM (check direct callers & tests)",
+        _ => "HIGH (God Node — verify full caller chain & run full test suite)",
+    };
+
+    let mut out = format!(
+        "# Impact Trace & Blast Radius: `{focus}`\n\
+         - **Total Blast Radius (≤3 hops)**: {total_blast} dependent file(s) — **Risk: {risk}**\n\
+         - **Direct Dependencies (Imports)**: {}\n\n",
+        if direct_deps.is_empty() {
+            "none".to_string()
+        } else {
+            direct_deps.iter().map(|d| format!("`{d}`")).collect::<Vec<_>>().join(", ")
+        }
+    );
+
+    if by_hop.is_empty() {
+        out.push_str("## Upstream Dependents (Callers)\n- No other files directly import this module.\n");
+    } else {
+        out.push_str("## Upstream Dependents (Blast Radius)\n");
+        for (hop, list) in by_hop {
+            out.push_str(&format!("- **Hop {hop}** ({}): {}\n", list.len(), list.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", ")));
+        }
+    }
+    Ok(out)
+}
+
 pub async fn exec_project_analyzer(args: &Value, cwd: &str) -> Result<String, String> {
     let action = args
         .get("action")
@@ -546,8 +855,20 @@ pub async fn exec_project_analyzer(args: &Value, cwd: &str) -> Result<String, St
         "dependencies" => exec_dependencies(&root),
         "git_insights" => exec_git_insights(&root).await,
         "pack_context" => exec_pack_context(&root, args),
+        "graph_map" | "graph" => {
+            let max_files = args.get("max_files").and_then(|v| v.as_u64()).unwrap_or(600) as usize;
+            exec_graph_map(&root, max_files)
+        }
+        "impact_trace" | "blast_radius" => {
+            let target = args
+                .get("target")
+                .or_else(|| args.get("file"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            exec_impact_trace(&root, target)
+        }
         _ => Err(format!(
-            "Unsupported project_analyzer action '{action}'. Use: overview, repomap, dependencies, git_insights, pack_context."
+            "Unsupported project_analyzer action '{action}'. Use: overview, repomap, dependencies, git_insights, pack_context, graph_map, impact_trace."
         )),
     }
 }

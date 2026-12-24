@@ -652,4 +652,69 @@ mod tests {
         assert_eq!(sanitized[6].role, "user");
         assert_eq!(sanitized[6].content, "Tiếp tục với Claude nhé");
     }
+
+    #[tokio::test]
+    async fn test_v5_3_apex_router_graph_map_and_intel() {
+        let _guard = env_lock().lock().await;
+        let tmp = TempFileGuard::new("v5_3_test");
+        std::fs::create_dir_all(&tmp.0).expect("mkdir");
+        std::env::set_var("AGENT_COMMAND_STATE_DIR", &tmp.0);
+
+        skills::ensure_builtin_master_skills();
+        let all = skills::discover_all_skills();
+        assert!(skills::find_skill("hq-ponytail-minimalism").is_some());
+        assert!(skills::find_skill("hq-superpowers-workflow").is_some());
+        assert!(skills::find_skill("hq-matt-pocock-engineering").is_some());
+        assert!(skills::find_skill("hq-graphify-codegraph").is_some());
+        assert!(skills::find_skill("hq-scrapling-extract").is_some());
+        assert!(skills::find_skill("hq-desktop-cua").is_some());
+
+        // 1. Smart Skill Router routes accurately & avoids Ponytail vs Superpowers collision
+        let r_pony = skills::route_relevant_skills("Sửa nhanh bug này theo kiểu ponytail tối giản nhất", &all, 4);
+        assert!(!r_pony.is_empty());
+        assert!(r_pony[0].0.name.contains("ponytail"), "Expected ponytail first, got {:?}", r_pony[0].0.name);
+        assert!(!r_pony.iter().any(|(s, _)| s.name.contains("superpowers")), "Should suppress heavy superpowers during quick ponytail fix");
+
+        let r_graph = skills::route_relevant_skills("Dựng knowledge graph và đo blast radius của codebase bằng graphify", &all, 4);
+        assert!(r_graph.iter().any(|(s, _)| s.name.contains("graphify")));
+
+        let r_scrap = skills::route_relevant_skills("Dùng scrapling cào dữ liệu bảng giá bằng css selector adaptive", &all, 4);
+        assert!(r_scrap.iter().any(|(s, _)| s.name.contains("scrapling")));
+
+        // 2. Pure-Rust Graphify Knowledge Graph (graph_map) & 3-hop Blast Radius (impact_trace)
+        let manifest_dir = env!("CARGO_MANIFEST_DIR");
+        let gm = analyzer::exec_project_analyzer(
+            &json!({"action": "graph_map", "path": manifest_dir}),
+            ".",
+        )
+        .await
+        .expect("graph_map");
+        assert!(gm.contains("Code Knowledge Graph"));
+        assert!(gm.contains("God Nodes"));
+        assert!(gm.contains("tools.rs"));
+
+        let imp = analyzer::exec_project_analyzer(
+            &json!({"action": "impact_trace", "path": manifest_dir, "target": "tools.rs"}),
+            ".",
+        )
+        .await
+        .expect("impact_trace");
+        assert!(imp.contains("Blast Radius"));
+        assert!(imp.contains("acp.rs"));
+
+        // 3. UI/UX Pro Max deep search_intel (works online with script or offline fallback)
+        let http = providers::build_http_client().unwrap();
+        let browser = browser::BrowserManager::new();
+        let intel = design_studio::exec_design_studio(
+            &json!({"action": "search_intel", "query": "navigation bottom bar", "stack": "flutter"}),
+            ".",
+            &http,
+            &browser,
+        )
+        .await
+        .expect("search_intel");
+        assert!(!intel.trim().is_empty());
+
+        std::env::remove_var("AGENT_COMMAND_STATE_DIR");
+    }
 }

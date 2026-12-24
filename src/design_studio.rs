@@ -776,6 +776,7 @@ pub async fn exec_design_studio(
 
     match action.as_str() {
         "list_styles" | "styles" => Ok(exec_list_styles()),
+        "search_intel" | "intel" | "search_ux" => exec_search_intel(args).await,
         "generate_design_system" | "design_system" => exec_generate_design_system(args, cwd).await,
         "audit_accessibility" | "audit_ui" | "audit" => exec_audit_accessibility(args, cwd),
         "render_preview" | "preview" | "mockup" => {
@@ -785,7 +786,7 @@ pub async fn exec_design_studio(
             exec_export_svg_asset(args, cwd, http, browser).await
         }
         _ => Err(format!(
-            "Unsupported design_studio action '{action}'. Use: generate_design_system, render_preview, audit_accessibility, export_svg_asset, list_styles."
+            "Unsupported design_studio action '{action}'. Use: generate_design_system, search_intel, render_preview, audit_accessibility, export_svg_asset, list_styles."
         )),
     }
 }
@@ -895,6 +896,87 @@ async fn query_ui_ux_pro_max(query: &str, project_name: &str) -> Option<String> 
     } else {
         Some(truncate_chars(&text, 4500))
     }
+}
+
+/// Deep query into `ui-ux-pro-max` by `--domain` (style, color, typography, ux, chart, landing,
+/// product, icons, react, web, motion) or `--stack` (23 stacks: flutter, swiftui, nextjs, shadcn...).
+async fn exec_search_intel(args: &Value) -> Result<String, String> {
+    let query = args
+        .get("query")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if query.is_empty() {
+        return Err("Missing 'query' for design_studio search_intel.".to_string());
+    }
+    let domain = args
+        .get("domain")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    let stack = args
+        .get("stack")
+        .or_else(|| args.get("platform"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    let max_results = args
+        .get("max_results")
+        .and_then(|v| v.as_u64())
+        .map(|n| n.clamp(1, 10))
+        .unwrap_or(5);
+
+    if let Some(script) = find_ui_ux_pro_max_script() {
+        let py = if cfg!(windows) { "python" } else { "python3" };
+        let mut cmd = Command::new(py);
+        cmd.arg(&script).arg(query);
+        if !stack.is_empty() && domain.is_empty() {
+            cmd.arg("--stack").arg(&stack);
+        } else if !domain.is_empty() {
+            cmd.arg("--domain").arg(&domain);
+        }
+        cmd.arg("-n").arg(max_results.to_string());
+        if let Ok(Ok(out)) = timeout(Duration::from_secs(8), cmd.output()).await {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !text.is_empty() {
+                    return Ok(format!(
+                        "UI/UX Pro Max Intelligence (query='{query}', domain='{}', stack='{}'):\n\n{}",
+                        if domain.is_empty() { "auto" } else { &domain },
+                        if stack.is_empty() { "none" } else { &stack },
+                        truncate_chars(&text, 9000)
+                    ));
+                }
+            }
+        }
+    }
+
+    // Offline fallback using embedded curated style library
+    let preset = select_style_preset(query, "");
+    Ok(format!(
+        "HQ Design Intel (offline fallback — `ui-ux-pro-max` script not found locally):\n\
+         - Best Matched Direction: `{}` — {} ({})\n\
+         - Atmosphere: {}\n\
+         - Palette: Light bg={} surface={} text={} primary={} | Dark bg={} surface={} text={}\n\
+         - Typography: Display=`{}` | Body=`{}`\n\
+         - Anti-Patterns to Avoid:\n  - {}\n",
+        preset.id,
+        preset.name,
+        preset.category,
+        preset.atmosphere,
+        preset.bg_light,
+        preset.surface_light,
+        preset.text_light,
+        preset.primary,
+        preset.bg_dark,
+        preset.surface_dark,
+        preset.text_dark,
+        preset.display_font,
+        preset.body_font,
+        preset.anti_patterns.join("\n  - ")
+    ))
 }
 
 async fn exec_generate_design_system(args: &Value, cwd: &str) -> Result<String, String> {

@@ -144,6 +144,96 @@ Khi người dùng yêu cầu đánh giá, sửa xấu hoặc nâng cấp một 
    - **P4 Polish & Motion:** Bo góc đồng bộ, đổ bóng tinh tế, micro-interaction.\n\
 4. **Đề xuất & áp dụng chỉnh sửa chuẩn xác**, sau đó render lại để chứng minh sự cải thiện (Before → After).\n",
         ),
+        (
+            "hq-ponytail-minimalism",
+            "---\n\
+name: hq-ponytail-minimalism\n\
+description: Ponytail Lazy Senior Dev Mode (DietrichGebert/ponytail) — giải quyết trọn vẹn bài toán bằng ít code mới nhất, thang 7 nấc YAGNI chống over-engineering cho bugfix, refactor gọn & tác vụ vừa/nhỏ.\n\
+---\n\
+# HQ Ponytail Minimalism (Ladder of Laziness)\n\n\
+Áp dụng cho mọi yêu cầu sửa lỗi, tối ưu gọn, refactor nhỏ hoặc khi người dùng yêu cầu tối giản/chống over-engineering:\n\
+1. **Đọc kỹ phạm vi trước khi sửa**: Tìm mọi caller, test, config chịu ảnh hưởng (dùng `project_analyzer(action='impact_trace')` hoặc `search_files`).\n\
+2. **Leo Thang Tối Giản (chọn nấc đầu tiên giải quyết trọn vẹn vấn đề)**:\n\
+   - Nấc 1: Có thật sự cần tồn tại không? Bỏ mọi option/abstraction/boilerplate chưa ai yêu cầu.\n\
+   - Nấc 2: Đã có sẵn helper/pattern trong codebase chưa? Tái sử dụng đúng quy ước dự án.\n\
+   - Nấc 3: Standard library / API nền tảng có làm sẵn không? Ưu tiên stdlib thay vì cài thêm gói.\n\
+   - Nấc 4: Nếu viết 1–5 dòng rõ nghĩa giải quyết tận gốc → không tách thêm lớp/file thừa.\n\
+   - Nấc 5: Xóa code thừa luôn tốt hơn viết thêm code mới.\n\
+3. **KHÔNG BAO GIỜ CẮT XÉN**: kiểm tra biên an toàn/bảo mật, xử lý lỗi tránh mất dữ liệu, accessibility và ít nhất 1 test/kiểm chứng thực tế cho logic mới.\n\
+4. **Chốt ngắn gọn 1–2 dòng**: nêu rõ đã bỏ qua điều gì không cần thiết và rủi ro cần lưu ý (nếu có).\n",
+        ),
+        (
+            "hq-superpowers-workflow",
+            "---\n\
+name: hq-superpowers-workflow\n\
+description: Superpowers Agentic Engineering Loop (obra/superpowers) — quy trình chặt chẽ cho tính năng lớn/phức tạp: Brainstorming -> Writing Plans -> TDD -> Systematic Debugging -> Subagent Review -> Verification Before Completion.\n\
+---\n\
+# HQ Superpowers Engineering Loop\n\n\
+Áp dụng cho tính năng lớn, tái cấu trúc đa module, hoặc lỗi phức tạp có rủi ro cao:\n\
+1. **Brainstorming & Scope**: Hiểu rõ yêu cầu, kiểm tra mã nguồn hiện hữu bằng `project_analyzer(action='graph_map')` trước khi viết bất kỳ dòng code nào.\n\
+2. **Writing Plans (`task_planner`)**: Tạo kế hoạch từng lát cắt nhỏ có thể kiểm chứng độc lập, nêu rõ file chạm tới và tiêu chí hoàn thành.\n\
+3. **Test-Driven Implementation (Red → Green → Refactor)**: Viết/chạy test thất bại trước khi sửa hoặc chứng minh bằng kiểm thử tự động song song với từng bước nhỏ.\n\
+4. **Systematic Debugging**: Khi gặp lỗi, tuyệt đối không đoán mò sửa đại — tái lập lỗi, truy nguyên nhân gốc rễ, sửa đúng 1 điểm căn nguyên.\n\
+5. **Subagent Parallel Verification (`delegate_task`)**: Với thay đổi lớn, giao subagent độc lập rà soát diff theo 2 trục (đúng spec + đúng chuẩn codebase).\n\
+6. **Verification Before Completion**: Bắt buộc chạy build/test/linter thật và quan sát output xanh 100% trước khi tuyên bố hoàn thành.\n",
+        ),
+        (
+            "hq-matt-pocock-engineering",
+            "---\n\
+name: hq-matt-pocock-engineering\n\
+description: Skills for Real Engineers (mattpocock/skills) — grill-me phỏng vấn ngược làm rõ yêu cầu, to-spec & to-tickets lát cắt dọc tracer-bullet, ubiquitous-language, improve-codebase-architecture & 2-axis code review.\n\
+---\n\
+# HQ Matt Pocock Real-Engineer Toolkit\n\n\
+Áp dụng khi yêu cầu còn mơ hồ, cần viết PRD/Spec, chia ticket, đặt tên miền hoặc cải thiện kiến trúc:\n\
+1. **Grill-Me (Làm rõ trước khi làm sai)**: Nếu yêu cầu thiếu ràng buộc quan trọng, đặt câu hỏi sắc gọn từng nhánh quyết định (kèm phương án khuyến nghị) cho tới khi rõ ~95%.\n\
+2. **Ubiquitous Language**: Khóa bộ thuật ngữ nhất quán giữa nghiệp vụ, tên hàm, tên bảng DB và UI.\n\
+3. **To-Spec → Vertical Tracer-Bullet Tickets (`task_planner`)**: Chia công việc thành các lát cắt dọc xuyên suốt (end-to-end chạy được ngay), tránh chia ngang kiểu \"xây hết DB rồi mới làm API\".\n\
+4. **Improve Codebase Architecture**: Giảm module nông (shallow modules), gom logic rời rạc thành ranh giới sâu, rõ hợp đồng và dễ viết test.\n\
+5. **Dual-Axis Code Review**: Luôn chấm riêng 2 trục — Trục 1: Đúng Spec/Yêu cầu nghiệp vụ; Trục 2: Đúng chuẩn kiến trúc & chất lượng mã nguồn.\n",
+        ),
+        (
+            "hq-graphify-codegraph",
+            "---\n\
+name: hq-graphify-codegraph\n\
+description: Codebase Knowledge Graph & Blast Radius (Graphify-Labs/graphify) — dựng đồ thị phụ thuộc, God Nodes, Communities, phát hiện vòng lặp & truy vết bán kính ảnh hưởng bằng project_analyzer(graph_map/impact_trace) hoặc graphify-out/.\n\
+---\n\
+# HQ Graphify Code Knowledge Graph Workflow\n\n\
+Khi cần hiểu nhanh kiến trúc codebase lạ, tìm file liên quan chéo module, hoặc đánh giá rủi ro trước khi sửa:\n\
+1. **Ưu tiên Đồ thị trước khi đọc từng file mù**: Gọi `project_analyzer(action='graph_map', path=...)` để nhận ngay:\n\
+   - Báo cáo từ `graphify-out/` nếu dự án đã chạy Graphify CLI.\n\
+   - Bản đồ phụ thuộc Rust thuần: **God Nodes** (module lõi bị phụ thuộc nhiều nhất), **Communities** (cụm chức năng), và **Circular Dependencies**.\n\
+2. **Đo Bán kính Ảnh hưởng (Blast Radius)**: Trước khi sửa file/module quan trọng, gọi `project_analyzer(action='impact_trace', path=..., target='<file_hoac_module>')` để thấy toàn bộ chuỗi caller 1–3 tầng.\n\
+3. **Chỉ đọc đúng các file trọng yếu** đã khoanh vùng → tiết kiệm 60–80% token ngữ cảnh và tránh sửa sót caller.\n",
+        ),
+        (
+            "hq-scrapling-extract",
+            "---\n\
+name: hq-scrapling-extract\n\
+description: Trích xuất dữ liệu web thông minh với Scrapling (D4Vinci/Scrapling) — hỗ trợ CSS selector thích nghi (adaptive), trang động JS, xuất Markdown/JSON sạch qua web_fetch(engine='scrapling') với 0 MB RAM lúc rảnh.\n\
+---\n\
+# HQ Scrapling Adaptive Web Extraction Workflow\n\n\
+Khi cần thu thập dữ liệu có cấu trúc từ website, trang SPA render bằng JavaScript, hoặc trang hay đổi DOM:\n\
+1. **Chọn chế độ phù hợp trong `web_fetch`**:\n\
+   - Trang tĩnh/API nhanh: `web_fetch(url=..., engine='auto')`.\n\
+   - Trích xuất phần tử cụ thể (bảng giá, danh sách bài, tiêu đề): `web_fetch(url=..., engine='scrapling', selector='article h2, table tr', adaptive=true)`.\n\
+   - Trang động cần render JavaScript: `web_fetch(url=..., engine='scrapling_dynamic', selector=...)` hoặc `browser_control`.\n\
+2. **Adaptive Selector**: Khi bật `adaptive=true`, Scrapling tự ghi nhớ chữ ký cấu trúc phần tử để vẫn tìm đúng dữ liệu ngay cả khi trang đổi class CSS.\n\
+3. **Nguyên tắc an toàn**: Chỉ trích xuất nội dung công khai/được phép truy cập; tuyệt đối không vượt CAPTCHA hoặc cơ chế xác minh con người.\n",
+        ),
+        (
+            "hq-desktop-cua",
+            "---\n\
+name: hq-desktop-cua\n\
+description: Quy trình điều khiển GUI Desktop chuẩn Accessibility Tree (agent-desktop trên macOS, UIAutomation trên Windows, xdotool/wmctrl trên Ubuntu) qua desktop_control — chạy ngầm không cướp chuột và tự phục hồi STALE_REF.\n\
+---\n\
+# HQ Desktop CUA Workflow (agent-desktop + Cross-OS)\n\n\
+Khi quan sát, kiểm thử UI hoặc thao tác trên ứng dụng desktop native:\n\
+1. **Kiểm tra trạng thái**: `desktop_control(action='status')` và `desktop_control(action='list_windows')`.\n\
+2. **Chụp Accessibility Tree thay vì click tọa độ mù**: `desktop_control(action='snapshot', app='<Tên App>')` để lấy danh sách ref `@<snap>:e<N>`.\n\
+3. **Thao tác theo ref (headless mặc định, không chiếm con trỏ chuột)**: `click(ref=...)`, `type(ref=..., text=...)`, `set_value(ref=..., text=...)`, `press(key=...)`, `hotkey(key=...)`.\n\
+4. **Phục hồi `STALE_REF`**: Nếu giao diện thay đổi khiến ref cũ hết hạn, bắt buộc chụp `snapshot` mới trước khi thao tác tiếp.\n\
+5. **Xác nhận trực quan**: Dùng `desktop_control(action='screenshot')` để kiểm tra bằng mắt (Vision) sau bước quan trọng.\n",
+        ),
     ];
 
     let root = hq_skills_dir();
@@ -314,6 +404,188 @@ pub fn discover_all_skills() -> Vec<SkillInfo> {
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     out
+}
+
+/// Smart Intent-Based Skill Router (Zero-Bloat, Anti-Conflict):
+/// Scores ALL discovered skills (500+ across hq/agents/hermes) against the user prompt and returns
+/// only the top `max_skills` most relevant skills (~250 tokens), applying methodology disambiguation
+/// so Ponytail (minimal/quick), Matt Pocock (spec/grill), and Superpowers (complex multi-step)
+/// complement each other instead of colliding.
+pub fn route_relevant_skills(
+    prompt: &str,
+    all_skills: &[SkillInfo],
+    max_skills: usize,
+) -> Vec<(SkillInfo, usize)> {
+    let low = prompt.to_lowercase();
+    if low.trim().is_empty() || all_skills.is_empty() || max_skills == 0 {
+        return Vec::new();
+    }
+
+    // Domain intent boosts: (keywords, preferred skill name substrings, boost score)
+    let intent_rules: &[(&[&str], &[&str], usize)] = &[
+        // Minimalist / quick fix / anti-overengineering -> Ponytail
+        (
+            &[
+                "ponytail", "yagni", "tối giản", "đơn giản nhất", "gọn nhất", "ngắn gọn",
+                "sửa nhanh", "bugfix", "fix bug", "over-engineering", "overengineering", "bloat",
+            ],
+            &["hq-ponytail-minimalism", "ponytail", "code-simplification"],
+            35,
+        ),
+        // Spec / interview / architecture / tickets -> Matt Pocock
+        (
+            &[
+                "matt pocock", "grill", "phỏng vấn", "làm rõ yêu cầu", "prd", "spec", "ticket",
+                "tracer bullet", "ubiquitous", "kiến trúc", "refactor", "code review", "review code",
+            ],
+            &["hq-matt-pocock-engineering", "matt-pocock", "interview-me", "spec-driven-development"],
+            32,
+        ),
+        // Complex multi-step / TDD / systematic debugging -> Superpowers
+        (
+            &[
+                "superpowers", "brainstorm", "lập kế hoạch", "tính năng mới", "tdd", "test-driven",
+                "debug phức tạp", "systematic", "subagent", "worktree", "đa bước", "toàn diện",
+            ],
+            &["hq-superpowers-workflow", "superpowers", "test-driven-development", "debugging-and-error-recovery"],
+            32,
+        ),
+        // Codebase Knowledge Graph / Blast Radius -> Graphify
+        (
+            &[
+                "graphify", "knowledge graph", "đồ thị", "graph_map", "impact_trace", "blast radius",
+                "bán kính ảnh hưởng", "phụ thuộc", "god node", "call graph", "phân tích dự án", "codebase",
+            ],
+            &["hq-graphify-codegraph", "graphify", "deep-project-audit"],
+            38,
+        ),
+        // Web scraping / structured extraction -> Scrapling
+        (
+            &[
+                "scrapling", "scrape", "crawl", "cào dữ liệu", "trích xuất web", "css selector",
+                "selector", "bảng giá", "lấy dữ liệu trang", "adaptive",
+            ],
+            &["hq-scrapling-extract", "scrapling", "agent-reach"],
+            38,
+        ),
+        // Desktop GUI Automation -> agent-desktop
+        (
+            &[
+                "agent-desktop", "desktop", "cửa sổ", "accessibility", "menubar", "gui",
+                "bấm nút", "mở app", "snapshot", "chụp màn hình",
+            ],
+            &["hq-desktop-cua", "agent-desktop", "cua-driver"],
+            36,
+        ),
+        // UI/UX Web, Mobile & Graphic Design -> Design Studio + ui-ux-pro-max
+        (
+            &[
+                "thiết kế", "design", "ui", "ux", "giao diện", "landing page", "mobile app",
+                "flutter", "swiftui", "liquid glass", "poster", "banner", "logo", "svg", "brand",
+                "wcag", "tương phản", "mockup", "wireframe", "ui-ux-pro-max",
+            ],
+            &[
+                "hq-web-design-pro",
+                "hq-mobile-app-design",
+                "hq-graphic-brand-studio",
+                "hq-design-critique-audit",
+                "ui-ux-pro-max",
+                "apple-design",
+            ],
+            36,
+        ),
+        // Executive Reports & Deep Research
+        (
+            &["báo cáo", "report", "pdf", "docx", "xlsx", "pptx", "nghiên cứu sâu", "research"],
+            &["executive-report-studio", "deep-research-storm"],
+            32,
+        ),
+    ];
+
+    // Extract prompt word tokens (>= 3 chars) for lexical matching
+    let tokens: Vec<String> = low
+        .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+        .filter(|w| w.chars().count() >= 3)
+        .map(String::from)
+        .collect();
+
+    // Detect explicit conflict suppression: if prompt looks like a quick fix / ponytail request
+    // and did NOT explicitly mention superpowers, penalize heavy process skills slightly
+    let wants_ponytail = low.contains("ponytail")
+        || low.contains("tối giản")
+        || low.contains("sửa nhanh")
+        || low.contains("yagni");
+    let wants_superpowers = low.contains("superpowers")
+        || low.contains("kế hoạch")
+        || low.contains("tính năng mới")
+        || low.contains("toàn diện");
+
+    let mut scored: Vec<(SkillInfo, usize)> = Vec::new();
+    for s in all_skills {
+        let name_low = s.name.to_lowercase();
+        let desc_low = s.description.to_lowercase();
+        let mut score: usize = 0;
+
+        // Exact skill name mention in prompt -> highest priority
+        if low.contains(&name_low) && name_low.len() >= 4 {
+            score += 60;
+        }
+
+        // Domain intent rule boosts
+        for (kws, targets, boost) in intent_rules {
+            if kws.iter().any(|kw| low.contains(kw)) {
+                if targets.iter().any(|t| name_low == *t || name_low.contains(t)) {
+                    score += *boost;
+                }
+            }
+        }
+
+        // Lexical token overlap
+        for tok in &tokens {
+            if name_low.contains(tok) {
+                score += 10;
+            } else if desc_low.contains(tok) {
+                score += 4;
+            }
+        }
+
+        // Slight preference for curated HQ built-in skills (cross-OS guaranteed) on ties
+        if score > 0 && s.source == "hq" {
+            score += 5;
+        }
+
+        // Anti-conflict guard: avoid firing heavy Superpowers alongside Ponytail unless both asked
+        if wants_ponytail && !wants_superpowers && name_low.contains("superpowers") {
+            score = score.saturating_sub(25);
+        }
+
+        if score >= 12 {
+            scored.push((s.clone(), score));
+        }
+    }
+
+    scored.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| a.0.name.to_lowercase().cmp(&b.0.name.to_lowercase()))
+    });
+
+    // Deduplicate near-identical skill families (e.g. keep top 1 per base slug)
+    let mut picked: Vec<(SkillInfo, usize)> = Vec::new();
+    let mut seen_family: HashSet<String> = HashSet::new();
+    for (s, sc) in scored {
+        let fam = s
+            .name
+            .to_lowercase()
+            .trim_start_matches("hq-")
+            .to_string();
+        if seen_family.insert(fam) {
+            picked.push((s, sc));
+            if picked.len() >= max_skills {
+                break;
+            }
+        }
+    }
+    picked
 }
 
 pub fn find_skill(name: &str) -> Option<SkillInfo> {

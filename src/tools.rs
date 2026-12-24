@@ -179,18 +179,19 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
         },
         LlmToolDef {
             name: "desktop_control".to_string(),
-            description: "Full Cross-OS Desktop CUA (Windows UIAutomation, macOS agent-desktop/Quartz, Ubuntu xdotool/wmctrl): status, system_info, screenshot (Vision), snapshot (AX/UIA tree), list_windows, focus_window, click, click_xy, double_click, right_click, type (Unicode-safe), press, hotkey, scroll, open_app, clipboard_read, clipboard_write.".to_string(),
+            description: "Full Cross-OS Desktop CUA (macOS agent-desktop headless AX Tree with STALE_REF guard + Quartz, Windows UIAutomation, Ubuntu xdotool/wmctrl): status, system_info, screenshot (Vision), snapshot (AX/UIA tree), list_windows, focus_window, click, click_xy, double_click, right_click, type (Unicode-safe), set_value (AX ref), press, hotkey, scroll, open_app, clipboard_read, clipboard_write.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["status", "system_info", "screenshot", "snapshot", "list_windows", "focus_window", "click", "click_xy", "double_click", "right_click", "type", "press", "hotkey", "scroll", "open_app", "clipboard_read", "clipboard_write"] },
+                    "action": { "type": "string", "enum": ["status", "system_info", "screenshot", "snapshot", "list_windows", "focus_window", "click", "click_xy", "double_click", "right_click", "type", "set_value", "press", "hotkey", "scroll", "open_app", "clipboard_read", "clipboard_write"] },
                     "app": { "type": "string", "description": "Application/window name (for snapshot, focus_window, open_app)" },
                     "ref": { "type": "string", "description": "Accessibility ref (e.g. @snap:e5) or Windows UIA control name" },
                     "target": { "type": "string", "description": "Target window/control name" },
+                    "interactive_only": { "type": "boolean", "description": "Only return interactive AX elements in agent-desktop snapshot (-i)" },
                     "x": { "type": "integer", "description": "Screen X coordinate (for click/click_xy/double_click/right_click/scroll)" },
                     "y": { "type": "integer", "description": "Screen Y coordinate" },
                     "delta": { "type": "integer", "description": "Scroll wheel lines (positive up, negative down)" },
-                    "text": { "type": "string", "description": "Text to type or copy to clipboard" },
+                    "text": { "type": "string", "description": "Text to type, set_value, or copy to clipboard" },
                     "key": { "type": "string", "description": "Key or hotkey chord (e.g. Return, cmd+c, ctrl+s, alt+tab)" },
                     "include_hidden": { "type": "boolean", "description": "Include hidden windows in list_windows (default false)" }
                 },
@@ -211,11 +212,14 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
         },
         LlmToolDef {
             name: "web_fetch".to_string(),
-            description: "Fetch readable text content from an HTTP/HTTPS URL.".to_string(),
+            description: "Fetch readable text or structured CSS-extracted data from an HTTP/HTTPS URL. Supports pure-Rust HTTP and on-demand Scrapling adaptive extractor (engine='scrapling'|'scrapling_dynamic' with CSS selector & adaptive=true; 0 MB idle RAM).".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "url": { "type": "string", "description": "HTTP or HTTPS URL to fetch" },
+                    "engine": { "type": "string", "enum": ["auto", "http", "scrapling", "scrapling_dynamic"], "description": "Extraction engine (default 'auto'; use 'scrapling' for CSS selector / adaptive extraction)" },
+                    "selector": { "type": "string", "description": "Optional CSS selector for Scrapling structured extraction (e.g. 'article h2, .price')" },
+                    "adaptive": { "type": "boolean", "description": "Enable Scrapling adaptive selector memory to survive DOM changes (default false)" },
                     "max_chars": { "type": "integer", "description": "Maximum characters to return (default 12000)" }
                 },
                 "required": ["url"]
@@ -311,14 +315,15 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
         },
         LlmToolDef {
             name: "project_analyzer".to_string(),
-            description: "Ultra-fast pure-Rust codebase & project analyzer (Repomix + Aider RepoMap + Tokei): overview (tech stack, LOC, tokens, tree), repomap (symbol & architecture index), dependencies (manifests + secret scan), git_insights (hotspots, contributors, log), pack_context (pack repo into AI-friendly Markdown).".to_string(),
+            description: "Ultra-fast pure-Rust codebase & project analyzer (Repomix + Aider RepoMap + Tokei + Graphify Knowledge Graph): overview, repomap, graph_map (God Nodes, Communities, Circular Deps + existing graphify-out/), impact_trace (3-hop Blast Radius for target file/module), dependencies (manifests + secret scan), git_insights, pack_context.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["overview", "repomap", "dependencies", "git_insights", "pack_context"] },
+                    "action": { "type": "string", "enum": ["overview", "repomap", "graph_map", "impact_trace", "dependencies", "git_insights", "pack_context"] },
                     "path": { "type": "string", "description": "Project root directory (default current workspace)" },
+                    "target": { "type": "string", "description": "Target file path or module name (for impact_trace / blast radius)" },
                     "max_depth": { "type": "integer", "description": "Directory tree depth for overview (default 3)" },
-                    "max_files": { "type": "integer", "description": "Max source files for repomap (default 40)" },
+                    "max_files": { "type": "integer", "description": "Max source files for repomap/graph_map (default 40/600)" },
                     "extensions": { "type": "array", "items": { "type": "string" }, "description": "Optional file extensions filter for pack_context (e.g. ['rs','py'])" },
                     "output_path": { "type": "string", "description": "Optional output file path for pack_context" }
                 },
@@ -497,13 +502,16 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
         },
         LlmToolDef {
             name: "design_studio".to_string(),
-            description: "HQ Design Studio Pro — End-to-end UI/UX, Mobile App & Graphic/Brand Design engine: (1) generate_design_system -> 9-section DESIGN.md + platform tokens (CSS/Tailwind/Flutter/SwiftUI/Compose/React Native/JSON) with WCAG 2.2 verification & live ui-ux-pro-max intel; (2) render_preview -> render HTML/SVG/Mobile Mockup/Poster/Banner/Social Card/Brand Board via Chrome CDP at Retina 2x PNG (+ optional PDF) and return [HQ_VISION_IMAGE] for visual self-critique; (3) audit_accessibility -> exact WCAG 2.2 contrast ratio math + UI/Mobile/Anti-Slop static audit; (4) export_svg_asset -> clean SVG + multi-size PNG/App Icon/Favicon kits; (5) list_styles.".to_string(),
+            description: "HQ Design Studio Pro — End-to-end UI/UX, Mobile App & Graphic/Brand Design engine: (1) generate_design_system -> 9-section DESIGN.md + platform tokens (CSS/Tailwind/Flutter/SwiftUI/Compose/React Native/JSON) with WCAG 2.2 verification & live ui-ux-pro-max intel; (2) search_intel -> query ui-ux-pro-max across 194 palettes, 89 styles, 141 UX rules, 25 charts & 23 stacks (--domain / --stack); (3) render_preview -> render HTML/SVG/Mobile Mockup/Poster/Banner/Social Card/Brand Board via Chrome CDP at Retina 2x PNG (+ optional PDF) and return [HQ_VISION_IMAGE] for visual self-critique; (4) audit_accessibility -> exact WCAG 2.2 contrast ratio math + UI/Mobile/Anti-Slop static audit; (5) export_svg_asset -> clean SVG + multi-size PNG/App Icon/Favicon kits; (6) list_styles.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["generate_design_system", "render_preview", "audit_accessibility", "export_svg_asset", "list_styles"] },
+                    "action": { "type": "string", "enum": ["generate_design_system", "search_intel", "render_preview", "audit_accessibility", "export_svg_asset", "list_styles"] },
                     "project_name": { "type": "string", "description": "Project/brand name (for generate_design_system)" },
-                    "query": { "type": "string", "description": "Industry, product type, or aesthetic description (e.g. 'fintech banking app tiếng việt', 'luxury fashion poster')" },
+                    "query": { "type": "string", "description": "Industry, product type, UX concern, or aesthetic description" },
+                    "domain": { "type": "string", "description": "ui-ux-pro-max domain for search_intel: style, color, typography, ux, chart, landing, product, icons, react, web, motion" },
+                    "stack": { "type": "string", "description": "ui-ux-pro-max tech stack for search_intel: flutter, swiftui, jetpack-compose, react-native, nextjs, shadcn, html-tailwind, vue, svelte, threejs, etc." },
+                    "max_results": { "type": "integer", "description": "Max results for search_intel (1..10, default 5)" },
                     "style": { "type": "string", "description": "Optional preset id (e.g. apple-liquid-glass, linear-precision, stripe-fintech, poster-swiss-editorial, vietnamese-heritage)" },
                     "platform": { "type": "string", "description": "Target platform: web, flutter, swiftui, compose, react-native, json, brand, graphic (default web)" },
                     "output_dir": { "type": "string", "description": "Directory to write DESIGN.md / token files / SVG exports" },
@@ -771,7 +779,7 @@ pub async fn execute_tool(
         "media_generate" => media::exec_media_generate(args, http).await,
         "chat_bridge" => bridge::exec_chat_bridge(args, http).await,
         "web_search" => desktop::exec_web_search(args, http).await,
-        "web_fetch" => exec_web_fetch(args, http).await,
+        "web_fetch" => exec_web_fetch(args, cwd, http).await,
         "memory_read" => exec_memory_read(args, storage),
         "memory_write" => exec_memory_write(args, storage),
         "session_search" => exec_session_search(args, storage),
@@ -1081,7 +1089,7 @@ async fn exec_run_command(args: &Value, cwd: &str) -> Result<String, String> {
     Ok(token_opt::compress_cli_output(&report, 14_000))
 }
 
-async fn exec_web_fetch(args: &Value, http: &reqwest::Client) -> Result<String, String> {
+async fn exec_web_fetch(args: &Value, cwd: &str, http: &reqwest::Client) -> Result<String, String> {
     let url = args
         .get("url")
         .and_then(|v| v.as_str())
@@ -1095,6 +1103,32 @@ async fn exec_web_fetch(args: &Value, http: &reqwest::Client) -> Result<String, 
         .and_then(|v| v.as_u64())
         .map(|n| n.clamp(500, 24_000) as usize)
         .unwrap_or(12_000);
+    let engine = args
+        .get("engine")
+        .and_then(|v| v.as_str())
+        .unwrap_or("auto")
+        .trim()
+        .to_lowercase();
+    let selector = args
+        .get("selector")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let adaptive = args
+        .get("adaptive")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    // Explicit Scrapling mode or CSS selector extraction -> on-demand Python worker (0 MB idle RAM)
+    if engine == "scrapling" || engine == "scrapling_dynamic" || !selector.is_empty() {
+        if let Ok(scrap_out) =
+            exec_scrapling_fetch(url, &engine, selector, adaptive, max_chars, cwd).await
+        {
+            return Ok(scrap_out);
+        } else if engine == "scrapling" || engine == "scrapling_dynamic" {
+            // Fall through with note if scrapling isn't installed on this host
+        }
+    }
 
     let resp = http
         .get(url)
@@ -1110,15 +1144,101 @@ async fn exec_web_fetch(args: &Value, http: &reqwest::Client) -> Result<String, 
         .unwrap_or("")
         .to_lowercase();
     let body = resp.text().await.map_err(|e| e.to_string())?;
+
+    // Auto-upgrade to Scrapling if standard reqwest gets 403/429 or minimal JS shell in auto mode
+    if engine == "auto" && (status.as_u16() == 403 || status.as_u16() == 429) {
+        if let Ok(scrap_out) =
+            exec_scrapling_fetch(url, "scrapling", selector, adaptive, max_chars, cwd).await
+        {
+            return Ok(scrap_out);
+        }
+    }
+
     let cleaned = if content_type.contains("html") {
         strip_html(&body)
     } else {
         body
     };
     Ok(format!(
-        "URL: {url}\nStatus: {status}\n\n{}",
+        "URL: {url}\nEngine: http (Rust reqwest)\nStatus: {status}\n\n{}",
         truncate_chars(&cleaned, max_chars)
     ))
+}
+
+async fn exec_scrapling_fetch(
+    url: &str,
+    engine: &str,
+    selector: &str,
+    adaptive: bool,
+    max_chars: usize,
+    cwd: &str,
+) -> Result<String, String> {
+    let payload = json!({
+        "url": url,
+        "engine": engine,
+        "selector": selector,
+        "adaptive": adaptive,
+        "max_chars": max_chars,
+        "storage_path": crate::config::state_dir().join("scrapling_adaptive.db").display().to_string(),
+    });
+    let py_code = format!(
+        r#"
+import json, sys
+cfg = json.loads({payload_str})
+try:
+    from scrapling.fetchers import Fetcher
+except Exception as e:
+    print("SCRAPLING_MISSING:" + str(e), file=sys.stderr)
+    sys.exit(42)
+
+url = cfg["url"]
+eng = cfg["engine"]
+sel = cfg["selector"].strip()
+adaptive = bool(cfg["adaptive"])
+max_chars = int(cfg["max_chars"])
+
+if eng == "scrapling_dynamic":
+    try:
+        from scrapling.fetchers import DynamicFetcher
+        page = DynamicFetcher.fetch(url, headless=True, network_idle=True)
+    except Exception:
+        page = Fetcher.get(url, stealthy_headers=True)
+else:
+    page = Fetcher.get(url, stealthy_headers=True)
+
+status = getattr(page, "status", 200)
+if sel:
+    try:
+        items = page.css(sel, adaptive=adaptive) if adaptive else page.css(sel)
+    except TypeError:
+        items = page.css(sel)
+    lines = []
+    for i, el in enumerate(items[:80], 1):
+        txt = " ".join(str(el.get_all_text() if hasattr(el, "get_all_text") else el.text or "").split())
+        href = el.attrib.get("href", "") if hasattr(el, "attrib") and isinstance(el.attrib, dict) else ""
+        if txt or href:
+            lines.append(f"{{i}}. {{txt}}" + (f" [{{href}}]" if href else ""))
+    body = f"Matched {{len(items)}} element(s) for CSS selector `{{sel}}` (adaptive={{adaptive}}):\n" + "\n".join(lines)
+else:
+    title = ""
+    try:
+        t = page.css("title::text").get()
+        if t:
+            title = str(t).strip()
+    except Exception:
+        pass
+    try:
+        text = page.get_all_text(ignore_tags=("script", "style", "noscript", "svg"))
+    except Exception:
+        text = str(getattr(page, "text", "") or "")
+    text = "\n".join(line.strip() for line in text.splitlines() if line.strip())
+    body = (f"Title: {{title}}\n\n" if title else "") + text
+
+print(f"URL: {{url}}\nEngine: scrapling ({{eng}})\nStatus: {{status}}\n\n" + body[:max_chars])
+"#,
+        payload_str = serde_json::to_string(&payload.to_string()).unwrap_or_else(|_| "\"{}\"".to_string())
+    );
+    py_worker::run_python_snippet(&py_code, cwd, 35, &[]).await
 }
 
 fn strip_html(html: &str) -> String {
@@ -1241,7 +1361,12 @@ fn exec_session_search(args: &Value, storage: &Storage) -> Result<String, String
     Ok(out)
 }
 
-pub fn build_workspace_context(cwd: &str, load_skills: bool, storage: &Storage) -> String {
+pub fn build_workspace_context(
+    cwd: &str,
+    load_skills: bool,
+    storage: &Storage,
+    user_prompt: &str,
+) -> String {
     let mut ctx = format!(
         "Môi trường thực thi:\n- OS: {} ({})\n- Workspace CWD: {}\n",
         std::env::consts::OS,
@@ -1280,16 +1405,28 @@ pub fn build_workspace_context(cwd: &str, load_skills: bool, storage: &Storage) 
             }
         }
         let all_skills = skills::discover_all_skills();
-        let hq_skills: Vec<_> = all_skills.iter().filter(|s| s.source == "hq").collect();
+        let routed = skills::route_relevant_skills(user_prompt, &all_skills, 5);
         ctx.push_str(&format!(
-            "\n[Skills: {} total (hq={}, agents={}, hermes={})]\n",
+            "\n[Skills: {} total (hq={}, agents={}, hermes={}) — gọi `skill_manager(action='read', name=...)` để đọc chi tiết khi cần]\n",
             all_skills.len(),
-            hq_skills.len(),
+            all_skills.iter().filter(|s| s.source == "hq").count(),
             all_skills.iter().filter(|s| s.source == "agents").count(),
             all_skills.iter().filter(|s| s.source == "hermes").count(),
         ));
-        for s in hq_skills.into_iter().take(6) {
-            ctx.push_str(&format!("  * {}: {}\n", s.name, truncate_chars(&s.description, 80)));
+        if !routed.is_empty() {
+            ctx.push_str("[Smart Skill Router — Top kỹ năng khớp nhất với yêu cầu hiện tại:]\n");
+            for (s, _) in routed {
+                ctx.push_str(&format!(
+                    "  * [{}] {}: {}\n",
+                    s.source,
+                    s.name,
+                    truncate_chars(&s.description, 110)
+                ));
+            }
+        } else {
+            for s in all_skills.iter().filter(|s| s.source == "hq").take(5) {
+                ctx.push_str(&format!("  * {}: {}\n", s.name, truncate_chars(&s.description, 90)));
+            }
         }
     }
 

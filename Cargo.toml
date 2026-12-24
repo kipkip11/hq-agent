@@ -1,8 +1,8 @@
 [package]
 name = "hq-agent"
-version = "5.2.0"
+version = "5.3.0"
 edition = "2021"
-description = "HQ Agent v5.2 Design Studio Pro SuperAgent — Hybrid Rust + On-Demand Python (31 Native Tools incl. HQ Design Studio Pro: DESIGN.md, Multi-Platform Tokens, WCAG 2.2 Audit, Retina 2x CDP Visual Preview & SVG Asset Exporter + Auto-Episodic FTS5 Memory, 4-Tier Token Economy, Parallel Tool Execution & Cross-OS Desktop CUA)"
+description = "HQ Agent v5.3 Apex Skill & Intelligence OS — Hybrid Rust + On-Demand Python (31 Native Tools: Smart Skill Router across 500+ Skills, Graphify Rust Knowledge Graph & Blast Radius, Scrapling Adaptive Web Extractor, Full agent-desktop CUA, HQ Design Studio Pro + ui-ux-pro-max Intel, Ponytail/Superpowers/Matt Pocock Workflows & Auto-Episodic FTS5 Memory)"
 license = "MIT"
 
 [[bin]]

@@ -607,7 +607,7 @@ impl AcpServer {
         let mut active_tools = token_opt::filter_tools_for_groups(&all_tools, &active_groups);
 
         let refreshed_rec = self.storage.get_session(session_id)?.unwrap_or(rec);
-        let ws_ctx = tools::build_workspace_context(&cwd, cfg.load_workspace_skills, &self.storage);
+        let ws_ctx = tools::build_workspace_context(&cwd, cfg.load_workspace_skills, &self.storage, user_prompt);
         let catalog_hint = token_opt::build_tool_catalog_hint(&active_groups);
         let auto_recall = memory_engine::build_auto_recall_block(
             &self.storage,
