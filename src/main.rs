@@ -717,4 +717,89 @@ mod tests {
 
         std::env::remove_var("AGENT_COMMAND_STATE_DIR");
     }
+
+    #[tokio::test]
+    async fn test_v5_4_cognitive_lessons_playbooks_and_smart_defaults() {
+        let _guard = env_lock().lock().await;
+        let tmp = TempFileGuard::new("v5_4_test");
+        std::fs::create_dir_all(&tmp.0).expect("mkdir");
+        std::env::set_var("AGENT_COMMAND_STATE_DIR", &tmp.0);
+
+        // 1. Auto-Lesson Memory captures error -> fix and auto-recalls in future turns
+        let st = Storage::open(&tmp.0.join("hq.db")).expect("open db");
+        memory_engine::record_recovery_lesson(
+            &st,
+            "/proj/app",
+            "run_command",
+            "pytest failed: ModuleNotFoundError: No module named pricing",
+            "run_command(PYTHONPATH=. pytest -q)",
+        );
+        let recall = memory_engine::build_auto_recall_block(
+            &st,
+            "/proj/app",
+            "Chạy pytest bị lỗi ModuleNotFoundError",
+            "new-sess-1",
+        );
+        assert!(recall.contains("Auto-Lesson Memory"));
+        assert!(recall.contains("PYTHONPATH=. pytest"));
+
+        // 2. Active Skill Playbook Injection embeds concise playbook for high-confidence matches
+        skills::ensure_builtin_master_skills();
+        let ws_ctx = tools::build_workspace_context(
+            "/proj/app",
+            true,
+            &st,
+            "Sửa nhanh bug này theo kiểu ponytail tối giản nhất",
+        );
+        assert!(ws_ctx.contains("Active Skill Playbook"));
+        assert!(ws_ctx.contains("hq-ponytail-minimalism"));
+
+        // 3. Smart Platform Inference in design_studio (solves Benchmark Task 4 Turn-1 Flutter!)
+        assert_eq!(
+            design_studio::infer_platform_from_query("Ví điện tử VietPay trên Flutter"),
+            "flutter"
+        );
+        assert_eq!(
+            design_studio::infer_platform_from_query("App iOS SwiftUI Liquid Glass"),
+            "swiftui"
+        );
+        assert_eq!(
+            design_studio::infer_platform_from_query("Thiết kế Poster sự kiện"),
+            "brand"
+        );
+        let out_dir = tmp.0.join("vietpay_auto_flutter");
+        let ds_res = design_studio::exec_design_studio(
+            &json!({
+                "action": "generate_design_system",
+                "project_name": "VietPay",
+                "query": "ví điện tử tiếng Việt trên Flutter",
+                "output_dir": out_dir.display().to_string(),
+                "write_files": true
+            }),
+            ".",
+            &providers::build_http_client().unwrap(),
+            &browser::BrowserManager::new(),
+        )
+        .await
+        .expect("auto-inferred flutter design system");
+        assert!(ds_res.contains("platform `flutter`"));
+        assert!(out_dir.join("app_design_tokens.dart").is_file());
+
+        // 4. Cognitive Guards & Failover helpers
+        assert!(acp::is_failover_eligible_error("HTTP 429 rate limit exceeded"));
+        assert!(!acp::is_failover_eligible_error("Invalid JSON argument"));
+        assert!(acp::is_verifiable_code_file("src/pricing.py"));
+        assert!(!acp::is_verifiable_code_file("DESIGN.md"));
+        assert!(acp::is_verification_tool_call("code_intel", &json!({"action": "verify"})));
+        assert!(!acp::is_verification_tool_call("code_intel", &json!({"action": "outline"})));
+
+        // 5. Soft prompt auto-upgrade for legacy v5.0 config
+        let mut legacy = HqAgentConfig::default();
+        legacy.system_prompt = "Bạn là HQ Agent v5.0 — old prompt".to_string();
+        legacy.save().expect("save legacy");
+        let reloaded = HqAgentConfig::load_or_create();
+        assert!(reloaded.system_prompt.contains("HQ Agent v5.4"));
+
+        std::env::remove_var("AGENT_COMMAND_STATE_DIR");
+    }
 }

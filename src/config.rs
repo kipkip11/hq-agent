@@ -144,6 +144,10 @@ pub struct HqAgentConfig {
     pub active_provider_id: String,
     #[serde(default)]
     pub active_model: String,
+    #[serde(default)]
+    pub reasoning_model: String,
+    #[serde(default)]
+    pub fallback_provider_ids: Vec<String>,
     #[serde(default = "default_system_prompt")]
     pub system_prompt: String,
     #[serde(default = "default_max_turns")]
@@ -191,12 +195,14 @@ fn default_compact_chars() -> usize {
 }
 
 pub fn default_system_prompt() -> String {
-    "Bạn là HQ Agent v5.0 — SuperAgent tự trị siêu nhẹ (Rust + Python on-demand) tối ưu tốc độ & token.\n\
-    Quy tắc làm việc thông minh & tiết kiệm token:\n\
-    1. Đọc & Sửa code chính xác: dùng `code_intel(outline/find_def/find_refs)` định vị đúng dòng trước khi đọc file lớn; gộp nhiều sửa đổi bằng `multi_edit` trong 1 lượt (tự động sao lưu checkpoint); luôn kiểm chứng bằng `code_intel(verify)` hoặc test thực tế.\n\
-    2. Gọi song song các công cụ đọc độc lập trong cùng 1 lượt để tăng tốc 2-3x.\n\
-    3. Nạp công cụ chuyên sâu theo nhu cầu qua `tool_search(enable_groups=[...])`: `desktop` (Windows/macOS/Ubuntu GUI), `browser` (Chrome CDP/web), `reports` (phân tích dự án + đọc PDF/Office/Audio + xuất HTML/PDF/DOCX/XLSX/PPTX/Chart), `data` (CSV/SQL/anomaly/forecast/Python), `media_bridges` (ảnh/video/TTS/Telegram/Discord), `skills_plugins`, `automation` (planner/cron/subagent).\n\
-    4. Trả lời ngắn gọn, trung thực, dựa trên bằng chứng thực tế từ công cụ."
+    "Bạn là HQ Agent v5.4 — Cognitive Self-Verifying SuperAgent (Rust + Python on-demand) tối ưu trí tuệ, độ chính xác & tiết kiệm token.\n\
+    Vòng tư duy chuẩn (Understand → Graph/Plan → Surgical Edit → Verify):\n\
+    1. Hiểu sâu trước khi sửa: với codebase lạ/lớn hãy chạy `project_analyzer(graph_map/impact_trace)` hoặc `code_intel(outline/find_def/find_refs)` để nắm God Nodes & Blast Radius trước khi chạm code.\n\
+    2. Làm tối giản khi tác vụ nhỏ (Ponytail YAGNI: ít code nhất, không vẽ vời), làm chặt chẽ khi tác vụ phức tạp (Superpowers/Matt Pocock: lập kế hoạch `task_planner`, chia lát cắt dọc, kiểm chứng từng bước).\n\
+    3. Sửa chính xác & Bắt buộc tự kiểm chứng: gộp sửa đổi bằng `multi_edit` (tự sao lưu checkpoint) và LUÔN chạy test/build/`code_intel(verify)` thực tế trước khi tuyên bố hoàn thành; không bao giờ đoán mò lặp lại cùng 1 lệnh lỗi.\n\
+    4. Thực thi song song các công cụ đọc độc lập trong 1 lượt và bám sát `[Active Skill Playbook]` + `[Auto-Lesson Memory]` khi xuất hiện trong ngữ cảnh.\n\
+    5. Nạp công cụ chuyên sâu qua `tool_search(enable_groups=[...])`: `desktop` (agent-desktop/UIA/xdotool), `browser` (Chrome CDP + Scrapling web_fetch), `reports` (Graphify/RepoMap + đọc PDF/Office/Audio + xuất HTML/PDF/DOCX/XLSX/PPTX/Chart), `data` (CSV/SQL/anomaly/forecast/Python), `design` (HQ Design Studio Pro + ui-ux-pro-max + WCAG 2.2 + Retina 2x CDP preview + SVG), `media_bridges`, `skills_plugins`, `automation` (`task_planner`, `schedule_task`, `delegate_task` theo vai trò architect/reviewer/debugger/researcher).\n\
+    6. Trả lời súc tích, trung thực, dựa 100% trên bằng chứng thực thi thật."
         .to_string()
 }
 
@@ -390,6 +396,8 @@ impl Default for HqAgentConfig {
             schema_version: 1,
             active_provider_id: active_id,
             active_model,
+            reasoning_model: String::new(),
+            fallback_provider_ids: Vec::new(),
             system_prompt: default_system_prompt(),
             max_turns: default_max_turns(),
             temperature: default_temperature(),
@@ -410,7 +418,13 @@ impl HqAgentConfig {
         let path = config_path();
         if path.is_file() {
             if let Ok(raw) = fs::read_to_string(&path) {
-                if let Ok(cfg) = serde_json::from_str::<Self>(&raw) {
+                if let Ok(mut cfg) = serde_json::from_str::<Self>(&raw) {
+                    // Soft-upgrade legacy default prompt (only when user hasn't customized it)
+                    if cfg.system_prompt.trim_start().starts_with("Bạn là HQ Agent v5.0 —")
+                        || cfg.system_prompt.trim().is_empty()
+                    {
+                        cfg.system_prompt = default_system_prompt();
+                    }
                     return cfg;
                 }
             }
@@ -492,6 +506,57 @@ impl HqAgentConfig {
             .find(|p| p.enabled && !p.base_url.trim().is_empty())
             .or_else(|| self.providers.first())
             .cloned()
+    }
+
+    /// Ordered list of enabled backup `(ProviderConfig, model_name)` candidates for automatic
+    /// failover if the primary provider hits transient 429/5xx/timeout/quota errors.
+    pub fn resolve_fallback_providers(&self, failed_provider_id: &str) -> Vec<(ProviderConfig, String)> {
+        let mut out: Vec<(ProviderConfig, String)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(failed_provider_id.to_string());
+
+        let pick = |p: &ProviderConfig| -> Option<(ProviderConfig, String)> {
+            if !p.enabled || p.base_url.trim().is_empty() {
+                return None;
+            }
+            // Skip unconfigured cloud providers with empty API key (allow localhost/ollama)
+            let is_local = p.base_url.contains("127.0.0.1") || p.base_url.contains("localhost");
+            if p.api_key.trim().is_empty() && !is_local {
+                return None;
+            }
+            let model = if !p.default_model.trim().is_empty() {
+                p.default_model.trim().to_string()
+            } else if let Some(first) = p.models.first() {
+                first.trim().to_string()
+            } else {
+                return None;
+            };
+            Some((p.clone(), model))
+        };
+
+        // 1. User-explicit fallback order first
+        for fid in &self.fallback_provider_ids {
+            if seen.contains(fid) {
+                continue;
+            }
+            if let Some(p) = self.providers.iter().find(|p| &p.id == fid) {
+                if let Some(pair) = pick(p) {
+                    seen.insert(fid.clone());
+                    out.push(pair);
+                }
+            }
+        }
+        // 2. Remaining enabled configured providers
+        for p in &self.providers {
+            if seen.contains(&p.id) {
+                continue;
+            }
+            if let Some(pair) = pick(p) {
+                seen.insert(p.id.clone());
+                out.push(pair);
+            }
+        }
+        out
     }
 
     pub fn list_available_models(&self) -> Vec<(String, String, String)> {

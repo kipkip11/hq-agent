@@ -488,13 +488,15 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
         },
         LlmToolDef {
             name: "delegate_task".to_string(),
-            description: "Delegate a self-contained subtask to an internal lightweight Rust subagent and receive its focused report.".to_string(),
+            description: "Delegate a focused subtask to a specialized internal lightweight Rust subagent (with role-based cognitive framing, token_opt tool filtering & parallel read execution) and receive its concise report.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "task": { "type": "string", "description": "Clear task description for the subagent" },
+                    "role": { "type": "string", "enum": ["architect", "reviewer", "debugger", "researcher", "implementer"], "description": "Optional specialist role (default 'implementer'; 'architect'/'reviewer' automatically use reasoning_model if configured)" },
                     "context": { "type": "string", "description": "Optional background context" },
                     "cwd": { "type": "string", "description": "Optional working directory" },
+                    "model": { "type": "string", "description": "Optional explicit provider::model override for this subagent" },
                     "max_turns": { "type": "integer", "description": "Max tool steps for subagent (1..15, default 8)" }
                 },
                 "required": ["task"]
@@ -1415,13 +1417,32 @@ pub fn build_workspace_context(
         ));
         if !routed.is_empty() {
             ctx.push_str("[Smart Skill Router — Top kỹ năng khớp nhất với yêu cầu hiện tại:]\n");
-            for (s, _) in routed {
+            for (s, sc) in &routed {
                 ctx.push_str(&format!(
-                    "  * [{}] {}: {}\n",
+                    "  * [{}] {} (score={}): {}\n",
                     s.source,
                     s.name,
+                    sc,
                     truncate_chars(&s.description, 110)
                 ));
+            }
+            // Active Skill Playbook Injection: auto-embed concise actionable playbook for high-confidence
+            // top 1-2 matches (score >= 40) so HQ Agent applies expert workflows on Turn 1 with 0 extra calls!
+            let mut injected_chars = 0usize;
+            let mut injected_count = 0usize;
+            for (s, sc) in &routed {
+                if *sc < 40 || injected_count >= 2 || injected_chars >= 1200 {
+                    break;
+                }
+                let playbook = skills::extract_skill_playbook(&s.path, 600);
+                if !playbook.is_empty() {
+                    if injected_count == 0 {
+                        ctx.push_str("\n[Active Skill Playbook — Áp dụng ngay cho lượt này:]\n");
+                    }
+                    ctx.push_str(&format!("### Playbook: `{}`\n{}\n", s.name, playbook));
+                    injected_chars += playbook.len();
+                    injected_count += 1;
+                }
             }
         } else {
             for s in all_skills.iter().filter(|s| s.source == "hq").take(5) {

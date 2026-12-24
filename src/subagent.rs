@@ -4,12 +4,36 @@ use crate::mcp::McpManager;
 use crate::process_mgr::ProcessManager;
 use crate::providers::{self, LlmMessage, LlmStreamEvent};
 use crate::storage::Storage;
+use crate::token_opt;
 use crate::tools::{self, truncate_chars};
+use futures_util::future::join_all;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
+fn role_system_prompt(role: &str, cwd: &str) -> String {
+    let persona = match role {
+        "architect" => {
+            "Bạn là Solution Architect Subagent của HQ Agent. Tập trung khảo sát kiến trúc (`project_analyzer(graph_map/impact_trace)`), phân tích trade-off, rủi ro phá vỡ (breaking changes) và đề xuất phương án sạch nhất. Không tự ý sửa file trừ khi được yêu cầu."
+        }
+        "reviewer" => {
+            "Bạn là Dual-Axis Code Reviewer Subagent của HQ Agent. Rà soát mã nguồn độc lập theo 2 trục: (1) Đúng Spec/Yêu cầu & edge cases, (2) Chất lượng kiến trúc, bảo mật, hiệu năng & test coverage. Báo cáo ngắn gọn theo mức P0/P1/P2 kèm file:line."
+        }
+        "debugger" => {
+            "Bạn là Systematic Debugger Subagent của HQ Agent. Tuyệt đối không đoán mò: tái lập lỗi, truy ngược nguyên nhân gốc rễ qua log/stack trace/caller chain (`code_intel`/`impact_trace`), đề xuất hoặc áp dụng bản vá nhỏ nhất và kiểm chứng xanh."
+        }
+        "researcher" => {
+            "Bạn là Deep Research Subagent của HQ Agent. Thu thập bằng chứng đa nguồn (`web_search`, `web_fetch`, `document_reader`, `search_files`), đối chiếu chéo và tổng hợp ngắn gọn kèm nguồn trích dẫn rõ ràng."
+        }
+        _ => {
+            "Bạn là Specialist Implementer Subagent của HQ Agent. Thực hiện chính xác nhiệm vụ được giao bằng các công cụ tối giản, kiểm chứng kết quả bằng test/build và báo cáo súc tích, đầy đủ bằng chứng."
+        }
+    };
+    format!("{persona}\nWorkspace CWD: {cwd}")
+}
+
 /// Runs a focused internal subagent turn inside the same lightweight Rust binary
-/// without spawning extra OS processes. Prevents recursion by omitting `delegate_task`.
+/// without spawning extra OS processes. Features role-based framing, `token_opt` tool filtering
+/// (~60% fewer schema tokens), optional `reasoning_model` escalation, and parallel read execution.
 pub async fn run_subagent_task(
     args: &Value,
     default_cwd: &str,
@@ -24,6 +48,12 @@ pub async fn run_subagent_task(
         .and_then(|v| v.as_str())
         .ok_or("Missing 'task' for delegate_task.")?
         .trim();
+    let role = args
+        .get("role")
+        .and_then(|v| v.as_str())
+        .unwrap_or("implementer")
+        .trim()
+        .to_lowercase();
     let extra_context = args
         .get("context")
         .and_then(|v| v.as_str())
@@ -41,19 +71,44 @@ pub async fn run_subagent_task(
         .unwrap_or(8);
 
     let cfg = HqAgentConfig::load_or_create();
+    // Model selection: explicit `model` > `cfg.reasoning_model` (for architect/reviewer/debugger) > active model
+    let requested_model = args
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            if matches!(role.as_str(), "architect" | "reviewer" | "debugger")
+                && !cfg.reasoning_model.trim().is_empty()
+            {
+                Some(cfg.reasoning_model.trim())
+            } else {
+                None
+            }
+        });
     let (provider, model_name) = cfg
-        .resolve_provider_and_model(None)
+        .resolve_provider_and_model(requested_model)
         .ok_or("No active provider configured for subagent.")?;
 
-    // Give subagent read/write/search/command/skill tools (exclude delegate_task to prevent loops)
-    let child_tools: Vec<_> = tools::builtin_tool_defs()
+    // Smart dynamic toolset filtering for subagent (prevents wasting ~6,000 schema tokens!)
+    let all_child_tools: Vec<_> = tools::builtin_tool_defs()
         .into_iter()
         .filter(|t| t.name != "delegate_task" && t.name != "schedule_task")
         .collect();
+    let mut active_groups = token_opt::detect_intent_groups(&format!("{task} {extra_context}"));
+    match role.as_str() {
+        "architect" | "reviewer" => {
+            active_groups.insert("reports".to_string());
+        }
+        "researcher" => {
+            active_groups.insert("browser".to_string());
+            active_groups.insert("reports".to_string());
+        }
+        _ => {}
+    }
+    let child_tools = token_opt::filter_tools_for_groups(&all_child_tools, &active_groups);
 
-    let sys = format!(
-        "Bạn là Subagent chuyên trách của HQ Agent. Hãy thực hiện chính xác nhiệm vụ được giao bằng các công cụ sẵn có và trả về báo cáo kết quả ngắn gọn, đầy đủ dữ kiện.\nWorkspace CWD: {cwd}"
-    );
+    let sys = role_system_prompt(&role, cwd);
     let user_msg = if extra_context.is_empty() {
         task.to_string()
     } else {
@@ -108,26 +163,77 @@ pub async fn run_subagent_task(
 
         if turn.tool_calls.is_empty() {
             return Ok(format!(
-                "[Subagent Report]\n{}",
+                "[Subagent Report | role={role} | model={model_name}]\n{}",
                 truncate_chars(turn.text.trim(), 16_000)
             ));
         }
 
-        for tc in &turn.tool_calls {
-            let out = match tools::execute_tool(&tc.name, &tc.arguments, cwd, storage, http, mcp, procs, browser).await {
-                Ok(s) => s,
-                Err(e) => format!("Tool error: {e}"),
-            };
-            messages.push(LlmMessage {
-                role: "tool".to_string(),
-                content: out,
-                images: Vec::new(),
-                tool_calls: Vec::new(),
-                tool_call_id: Some(tc.id.clone()),
-                tool_name: Some(tc.name.clone()),
+        // Parallel execution for concurrent read-only tool calls inside subagent too!
+        let can_parallel = turn.tool_calls.len() > 1
+            && turn
+                .tool_calls
+                .iter()
+                .all(|tc| token_opt::is_parallel_safe_tool(&tc.name));
+
+        if can_parallel {
+            let futs = turn.tool_calls.iter().map(|tc| async move {
+                tools::execute_tool(
+                    &tc.name,
+                    &tc.arguments,
+                    cwd,
+                    storage,
+                    http,
+                    mcp,
+                    procs,
+                    browser,
+                )
+                .await
             });
+            let results = join_all(futs).await;
+            for (tc, res) in turn.tool_calls.iter().zip(results.into_iter()) {
+                let out = match res {
+                    Ok(s) => s,
+                    Err(e) => format!("Tool error: {e}"),
+                };
+                messages.push(LlmMessage {
+                    role: "tool".to_string(),
+                    content: out,
+                    images: Vec::new(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: Some(tc.id.clone()),
+                    tool_name: Some(tc.name.clone()),
+                });
+            }
+        } else {
+            for tc in &turn.tool_calls {
+                let out = match tools::execute_tool(
+                    &tc.name,
+                    &tc.arguments,
+                    cwd,
+                    storage,
+                    http,
+                    mcp,
+                    procs,
+                    browser,
+                )
+                .await
+                {
+                    Ok(s) => s,
+                    Err(e) => format!("Tool error: {e}"),
+                };
+                messages.push(LlmMessage {
+                    role: "tool".to_string(),
+                    content: out,
+                    images: Vec::new(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: Some(tc.id.clone()),
+                    tool_name: Some(tc.name.clone()),
+                });
+            }
         }
     }
 
-    Ok("[Subagent Report] Reached max_turns limit before final summary.".to_string())
+    Ok(format!(
+        "[Subagent Report | role={role}] Reached max step limit ({max_steps}) without final text response."
+    ))
 }

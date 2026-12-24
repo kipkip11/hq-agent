@@ -588,6 +588,25 @@ pub fn route_relevant_skills(
     picked
 }
 
+/// Extract the concise actionable body of a matched SKILL.md (stripping YAML frontmatter)
+/// for Active Playbook Injection so high-confidence skills guide the LLM on turn 1 with 0 extra tool calls.
+pub fn extract_skill_playbook(skill_path: &str, max_chars: usize) -> String {
+    let Ok(raw) = fs::read_to_string(skill_path) else {
+        return String::new();
+    };
+    let trimmed = raw.trim_start_matches('\u{feff}');
+    let body = if let Some(rest) = trimmed.strip_prefix("---") {
+        if let Some(end_idx) = rest.find("\n---") {
+            rest[end_idx + 4..].trim()
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    truncate_chars(body, max_chars)
+}
+
 pub fn find_skill(name: &str) -> Option<SkillInfo> {
     let needle = name.trim().to_lowercase();
     if needle.is_empty() {

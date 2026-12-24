@@ -175,6 +175,32 @@ pub fn record_turn_episode(
     );
 }
 
+/// Deterministically capture a reusable failure-to-fix lesson (0 extra LLM tokens!)
+/// whenever a failed tool call is successfully overcome later in the same turn.
+pub fn record_recovery_lesson(
+    storage: &Storage,
+    workspace_cwd: &str,
+    failed_tool: &str,
+    error_summary: &str,
+    recovery_action: &str,
+) {
+    let err_clean = tools::truncate_chars(
+        &error_summary
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" "),
+        180,
+    );
+    let rec_clean = tools::truncate_chars(recovery_action.trim(), 180);
+    if err_clean.len() < 8 || rec_clean.is_empty() {
+        return;
+    }
+    let norm_cwd = normalize_cwd(workspace_cwd);
+    let _ = storage.insert_lesson(&norm_cwd, failed_tool, &err_clean, &rec_clean);
+}
+
 fn format_episode_line(ep: &EpisodeRecord, current_session_id: &str) -> String {
     let ts_short = ep.created_at.get(..16).unwrap_or(&ep.created_at).replace('T', " ");
     let prov = if ep.provider_id.is_empty() {
@@ -254,8 +280,23 @@ pub fn build_auto_recall_block(
         }
     }
 
+    let mut lessons_block = String::new();
+    if let Ok(lessons) = storage.search_lessons(user_prompt, Some(&norm_cwd), 3) {
+        if !lessons.is_empty() {
+            lessons_block.push_str("\n[Bài học kinh nghiệm tự học (Auto-Lesson Memory — tránh lặp lỗi cũ):]\n");
+            for l in lessons {
+                lessons_block.push_str(&format!(
+                    "- Khi `{}` lỗi ({}) → Đã khắc phục bằng: {}\n",
+                    l.tool_name,
+                    tools::truncate_chars(&l.error_pattern, 110),
+                    tools::truncate_chars(&l.resolution, 130)
+                ));
+            }
+        }
+    }
+
     if picked.is_empty() {
-        return String::new();
+        return lessons_block;
     }
 
     // Prioritize cross-session episodes first when current session is brand new,
@@ -274,6 +315,9 @@ pub fn build_auto_recall_block(
         }
         block.push_str(&line);
         block.push('\n');
+    }
+    if !lessons_block.is_empty() {
+        block.push_str(&lessons_block);
     }
     block
 }

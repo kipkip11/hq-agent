@@ -678,6 +678,14 @@ impl AcpServer {
         let mut turn_actions: Vec<String> = Vec::new();
         let mut turn_files: Vec<String> = Vec::new();
         let mut last_assistant_reply = String::new();
+        // v5.4 Cognitive Self-Verification & Reflexion State
+        let mut edited_code_files: Vec<String> = Vec::new();
+        let mut ran_verification = false;
+        let mut verification_nudged = false;
+        let mut failed_call_counts: HashMap<String, usize> = HashMap::new();
+        let mut last_failed_tool: Option<(String, String)> = None;
+        let mut active_provider = provider.clone();
+        let mut active_model = model_name.clone();
 
         for _step in 0..max_turns {
             if *cancel_rx.borrow() {
@@ -732,15 +740,15 @@ impl AcpServer {
             let (masked_messages, _, _) = token_opt::apply_observation_masking(&messages, 4, 600);
             let wire_messages = memory_engine::sanitize_history_for_provider(
                 &masked_messages,
-                &provider.kind,
+                &active_provider.kind,
                 prev_model_tag.as_deref(),
                 &current_model_tag,
             );
 
             let chat_fut = providers::stream_chat(
                 &self.http,
-                &provider,
-                &model_name,
+                &active_provider,
+                &active_model,
                 &wire_messages,
                 &active_tools,
                 cfg.temperature,
@@ -748,7 +756,7 @@ impl AcpServer {
                 ev_tx,
             );
 
-            let turn_res = tokio::select! {
+            let mut turn_res = tokio::select! {
                 res = chat_fut => res,
                 _ = cancel_rx.changed() => {
                     forwarder.abort();
@@ -756,6 +764,63 @@ impl AcpServer {
                 }
             };
             let _ = forwarder.await;
+
+            // v5.4 Automatic Provider Failover on transient 429/5xx/quota/timeout errors
+            if let Err(ref primary_err) = turn_res {
+                if is_failover_eligible_error(primary_err) {
+                    let backups = cfg.resolve_fallback_providers(&active_provider.id);
+                    for (fb_prov, fb_model) in backups {
+                        let fb_wire = memory_engine::sanitize_history_for_provider(
+                            &masked_messages,
+                            &fb_prov.kind,
+                            Some(&format!("{}::{}", active_provider.id, active_model)),
+                            &format!("{}::{}", fb_prov.id, fb_model),
+                        );
+                        let (fb_tx, mut fb_rx) = mpsc::unbounded_channel::<LlmStreamEvent>();
+                        let sid_fb = session_id.to_string();
+                        let out_fb = self.stdout_tx.clone();
+                        let fb_fwd = tokio::spawn(async move {
+                            while let Some(ev) = fb_rx.recv().await {
+                                let update = match ev {
+                                    LlmStreamEvent::TextDelta(t) => json!({
+                                        "sessionUpdate": "agent_message_chunk",
+                                        "content": { "type": "text", "text": t }
+                                    }),
+                                    LlmStreamEvent::ThoughtDelta(t) => json!({
+                                        "sessionUpdate": "agent_thought_chunk",
+                                        "content": { "type": "text", "text": t }
+                                    }),
+                                };
+                                if let Ok(line) = serde_json::to_string(&json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": { "sessionId": sid_fb, "update": update }
+                                })) {
+                                    let _ = out_fb.send(line);
+                                }
+                            }
+                        });
+                        let fb_res = providers::stream_chat(
+                            &self.http,
+                            &fb_prov,
+                            &fb_model,
+                            &fb_wire,
+                            &active_tools,
+                            cfg.temperature,
+                            cfg.max_tokens,
+                            fb_tx,
+                        )
+                        .await;
+                        let _ = fb_fwd.await;
+                        if fb_res.is_ok() {
+                            active_provider = fb_prov;
+                            active_model = fb_model;
+                            turn_res = fb_res;
+                            break;
+                        }
+                    }
+                }
+            }
 
             let turn = turn_res?;
             total_usage.input_tokens += turn.usage.input_tokens;
@@ -808,12 +873,36 @@ impl AcpServer {
             }
 
             if turn.tool_calls.is_empty() {
+                // v5.4 Cognitive Post-Edit Verification Guard:
+                // If agent modified source code files but tried to finish without running any
+                // verification (test/build/lint/verify), gently nudge ONCE before allowing completion.
+                if !edited_code_files.is_empty()
+                    && !ran_verification
+                    && !verification_nudged
+                    && _step + 1 < max_turns
+                {
+                    verification_nudged = true;
+                    let sample: Vec<String> = edited_code_files.iter().take(5).cloned().collect();
+                    messages.push(LlmMessage {
+                        role: "user".to_string(),
+                        content: format!(
+                            "[Cognitive Verification Guard] Bạn vừa chỉnh sửa file mã nguồn ({}) nhưng chưa chạy bất kỳ kiểm chứng nào (`code_intel(verify)` hoặc `run_command` chạy test/build/lint). Hãy chạy kiểm chứng nhanh để chắc chắn không có lỗi biên dịch/test rồi chốt kết quả cuối.",
+                            sample.join(", ")
+                        ),
+                        images: Vec::new(),
+                        tool_calls: Vec::new(),
+                        tool_call_id: None,
+                        tool_name: None,
+                    });
+                    continue;
+                }
+
                 memory_engine::record_turn_episode(
                     &self.storage,
                     session_id,
                     &cwd,
-                    &provider.id,
-                    &model_name,
+                    &active_provider.id,
+                    &active_model,
                     user_prompt,
                     &turn_actions,
                     &turn_files,
@@ -822,7 +911,7 @@ impl AcpServer {
                 self.session_last_models
                     .lock()
                     .await
-                    .insert(session_id.to_string(), current_model_tag.clone());
+                    .insert(session_id.to_string(), format!("{}::{}", active_provider.id, active_model));
                 return Ok(("end_turn".to_string(), total_usage));
             }
 
@@ -956,7 +1045,7 @@ impl AcpServer {
                         true
                     };
 
-                    let (status_str, tool_output) = if !allowed {
+                    let (status_str, mut tool_output) = if !allowed {
                         (
                             "failed",
                             "Permission denied by user for this tool call.".to_string(),
@@ -995,15 +1084,48 @@ impl AcpServer {
                         }
                     };
 
-                    turn_actions.push(memory_engine::format_tool_action(
+                    // v5.4 Cognitive Telemetry: Track edited code files, verification runs,
+                    // Doom-Loop Breaker & Auto-Lesson capture (0 extra LLM tokens!)
+                    let action_desc = memory_engine::format_tool_action(
                         &tc.name,
                         &tc.arguments,
                         status_str == "completed",
-                    ));
-                    turn_files.extend(memory_engine::extract_files_from_tool_call(
-                        &tc.name,
-                        &tc.arguments,
-                    ));
+                    );
+                    let touched_now = memory_engine::extract_files_from_tool_call(&tc.name, &tc.arguments);
+                    if status_str == "completed" {
+                        if matches!(tc.name.as_str(), "write_file" | "edit_file" | "multi_edit") {
+                            for f in &touched_now {
+                                if is_verifiable_code_file(f) && !edited_code_files.contains(f) {
+                                    edited_code_files.push(f.clone());
+                                }
+                            }
+                        }
+                        if is_verification_tool_call(&tc.name, &tc.arguments) {
+                            ran_verification = true;
+                        }
+                        if let Some((ftool, ferr)) = last_failed_tool.take() {
+                            memory_engine::record_recovery_lesson(
+                                &self.storage,
+                                &cwd,
+                                &ftool,
+                                &ferr,
+                                &action_desc,
+                            );
+                        }
+                    } else {
+                        let sig = format!("{}:{}", tc.name, tc.arguments);
+                        let cnt = failed_call_counts.entry(sig).or_insert(0);
+                        *cnt += 1;
+                        last_failed_tool = Some((tc.name.clone(), tools::truncate_chars(&tool_output, 180)));
+                        if *cnt >= 2 {
+                            tool_output.push_str(
+                                "\n\n[Cognitive Reflexion — Doom-Loop Breaker] Lệnh công cụ này đã thất bại lặp lại với cùng tham số. DỪNG gọi lại giống hệt nhau: hãy đọc kỹ thông báo lỗi ở trên, kiểm tra lại đường dẫn/cú pháp/caller hoặc đổi sang cách tiếp cận khác."
+                            );
+                        }
+                    }
+
+                    turn_actions.push(action_desc);
+                    turn_files.extend(touched_now);
 
                     self.send_session_update(
                         session_id,
@@ -1202,4 +1324,45 @@ fn extract_prompt_text(prompt: Option<&Value>) -> String {
         return out;
     }
     String::new()
+}
+
+pub(crate) fn is_failover_eligible_error(err: &str) -> bool {
+    let low = err.to_lowercase();
+    low.contains("429")
+        || low.contains("500")
+        || low.contains("502")
+        || low.contains("503")
+        || low.contains("504")
+        || low.contains("timeout")
+        || low.contains("timed out")
+        || low.contains("quota")
+        || low.contains("rate limit")
+        || low.contains("connection")
+        || low.contains("overloaded")
+}
+
+pub(crate) fn is_verifiable_code_file(path: &str) -> bool {
+    let low = path.trim().to_lowercase();
+    let ext = low.rsplit('.').next().unwrap_or("");
+    matches!(
+        ext,
+        "rs" | "py" | "ts" | "tsx" | "js" | "jsx" | "dart" | "go" | "java" | "kt" | "swift" | "c" | "cpp" | "h" | "hpp" | "cs" | "rb" | "php"
+    )
+}
+
+pub(crate) fn is_verification_tool_call(tool_name: &str, args: &Value) -> bool {
+    match tool_name {
+        "run_command" | "python_exec" => true,
+        "code_intel" => args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .map(|a| a.eq_ignore_ascii_case("verify"))
+            .unwrap_or(false),
+        "design_studio" => args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .map(|a| matches!(a.to_lowercase().as_str(), "audit_accessibility" | "render_preview"))
+            .unwrap_or(false),
+        _ => false,
+    }
 }

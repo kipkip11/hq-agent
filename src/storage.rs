@@ -78,6 +78,16 @@ pub struct EpisodeRecord {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LessonRecord {
+    pub id: i64,
+    pub workspace_cwd: String,
+    pub tool_name: String,
+    pub error_pattern: String,
+    pub resolution: String,
+    pub created_at: String,
+}
+
 pub struct Storage {
     conn: Mutex<Connection>,
 }
@@ -155,12 +165,26 @@ impl Storage {
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_episodes_cwd ON episodes(workspace_cwd, id DESC);
-            CREATE INDEX IF NOT EXISTS idx_episodes_session ON episodes(session_id, id DESC);",
+            CREATE INDEX IF NOT EXISTS idx_episodes_session ON episodes(session_id, id DESC);
+            CREATE TABLE IF NOT EXISTS lessons (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                workspace_cwd TEXT NOT NULL DEFAULT '',
+                tool_name TEXT NOT NULL DEFAULT '',
+                error_pattern TEXT NOT NULL DEFAULT '',
+                resolution TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_lessons_cwd ON lessons(workspace_cwd, id DESC);",
         )
         .map_err(|e| format!("init schema failed: {e}"))?;
         let _ = conn.execute_batch(
             "CREATE VIRTUAL TABLE IF NOT EXISTS episodes_fts USING fts5(
                 episode_id UNINDEXED,
+                workspace_cwd UNINDEXED,
+                body
+            );
+            CREATE VIRTUAL TABLE IF NOT EXISTS lessons_fts USING fts5(
+                lesson_id UNINDEXED,
                 workspace_cwd UNINDEXED,
                 body
             );",
@@ -850,6 +874,114 @@ impl Storage {
             }
         }
 
+        Ok(out)
+    }
+
+    /// Record a distilled self-learned lesson (error_pattern -> successful resolution) for future recall.
+    pub fn insert_lesson(
+        &self,
+        workspace_cwd: &str,
+        tool_name: &str,
+        error_pattern: &str,
+        resolution: &str,
+    ) -> Result<i64, String> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let existing: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM lessons WHERE tool_name = ?1 AND error_pattern = ?2 ORDER BY id DESC LIMIT 1",
+                params![tool_name, error_pattern],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
+        if let Some(eid) = existing {
+            let _ = conn.execute(
+                "UPDATE lessons SET resolution = ?1, created_at = ?2 WHERE id = ?3",
+                params![resolution, now, eid],
+            );
+            return Ok(eid);
+        }
+        conn.execute(
+            "INSERT INTO lessons (workspace_cwd, tool_name, error_pattern, resolution, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![workspace_cwd, tool_name, error_pattern, resolution, now],
+        )
+        .map_err(|e| format!("insert_lesson failed: {e}"))?;
+        let lid = conn.last_insert_rowid();
+        let body = format!("{tool_name} {error_pattern} {resolution}");
+        let _ = conn.execute(
+            "INSERT INTO lessons_fts (lesson_id, workspace_cwd, body) VALUES (?1, ?2, ?3)",
+            params![lid.to_string(), workspace_cwd, body],
+        );
+        Ok(lid)
+    }
+
+    pub fn search_lessons(
+        &self,
+        query: &str,
+        workspace_cwd: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<LessonRecord>, String> {
+        let tokens: Vec<String> = query
+            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| s.chars().count() >= 3)
+            .take(8)
+            .collect();
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut out: Vec<LessonRecord> = Vec::new();
+
+        if !tokens.is_empty() {
+            let fts_query = tokens
+                .iter()
+                .map(|t| format!("\"{}\"*", t.replace('"', "")))
+                .collect::<Vec<_>>()
+                .join(" OR ");
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT l.id, l.workspace_cwd, l.tool_name, l.error_pattern, l.resolution, l.created_at
+                 FROM lessons_fts f
+                 JOIN lessons l ON l.id = CAST(f.lesson_id AS INTEGER)
+                 WHERE lessons_fts MATCH ?1
+                 ORDER BY bm25(lessons_fts) ASC, l.id DESC
+                 LIMIT ?2",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![fts_query, limit as i64], |r| {
+                    Ok(LessonRecord {
+                        id: r.get(0)?,
+                        workspace_cwd: r.get(1)?,
+                        tool_name: r.get(2)?,
+                        error_pattern: r.get(3)?,
+                        resolution: r.get(4)?,
+                        created_at: r.get(5)?,
+                    })
+                }) {
+                    out = rows.flatten().collect();
+                }
+            }
+        }
+
+        if out.is_empty() {
+            if let Some(cwd) = workspace_cwd.map(str::trim).filter(|s| !s.is_empty()) {
+                if let Ok(mut stmt) = conn.prepare(
+                    "SELECT id, workspace_cwd, tool_name, error_pattern, resolution, created_at
+                     FROM lessons WHERE workspace_cwd = ?1 ORDER BY id DESC LIMIT ?2",
+                ) {
+                    if let Ok(rows) = stmt.query_map(params![cwd, limit as i64], |r| {
+                        Ok(LessonRecord {
+                            id: r.get(0)?,
+                            workspace_cwd: r.get(1)?,
+                            tool_name: r.get(2)?,
+                            error_pattern: r.get(3)?,
+                            resolution: r.get(4)?,
+                            created_at: r.get(5)?,
+                        })
+                    }) {
+                        out = rows.flatten().collect();
+                    }
+                }
+            }
+        }
         Ok(out)
     }
 }

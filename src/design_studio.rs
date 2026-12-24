@@ -875,6 +875,25 @@ fn has_vietnamese(text: &str) -> bool {
     })
 }
 
+/// Smart Parameter Inference: automatically infer target platform from query/project_name
+/// when LLM omits the explicit `platform` field (eliminates wasted retry turns!).
+pub fn infer_platform_from_query(text: &str) -> String {
+    let low = text.to_lowercase();
+    if low.contains("flutter") || low.contains("dart") {
+        "flutter".to_string()
+    } else if low.contains("swiftui") || low.contains("ios") || low.contains("macos") || low.contains("swift") {
+        "swiftui".to_string()
+    } else if low.contains("jetpack compose") || low.contains("compose") || low.contains("kotlin") || low.contains("android") {
+        "compose".to_string()
+    } else if low.contains("react native") || low.contains("react-native") || low.contains("expo") {
+        "react-native".to_string()
+    } else if low.contains("poster") || low.contains("banner") || low.contains("logo") || low.contains("brand") || low.contains("thương hiệu") || low.contains("name card") {
+        "brand".to_string()
+    } else {
+        "web".to_string()
+    }
+}
+
 async fn query_ui_ux_pro_max(query: &str, project_name: &str) -> Option<String> {
     let script = find_ui_ux_pro_max_script()?;
     let py = if cfg!(windows) { "python" } else { "python3" };
@@ -998,12 +1017,17 @@ async fn exec_generate_design_system(args: &Value, cwd: &str) -> Result<String, 
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim();
-    let platform = args
+    let explicit_platform = args
         .get("platform")
         .and_then(|v| v.as_str())
-        .unwrap_or("web")
+        .unwrap_or("")
         .trim()
         .to_lowercase();
+    let platform = if !explicit_platform.is_empty() {
+        explicit_platform
+    } else {
+        infer_platform_from_query(&format!("{project_name} {query}"))
+    };
     let write_files = args
         .get("write_files")
         .and_then(|v| v.as_bool())

@@ -1,8 +1,8 @@
 [package]
 name = "hq-agent"
-version = "5.3.0"
+version = "5.4.0"
 edition = "2021"
-description = "HQ Agent v5.3 Apex Skill & Intelligence OS — Hybrid Rust + On-Demand Python (31 Native Tools: Smart Skill Router across 500+ Skills, Graphify Rust Knowledge Graph & Blast Radius, Scrapling Adaptive Web Extractor, Full agent-desktop CUA, HQ Design Studio Pro + ui-ux-pro-max Intel, Ponytail/Superpowers/Matt Pocock Workflows & Auto-Episodic FTS5 Memory)"
+description = "HQ Agent v5.4 Cognitive Self-Verifying SuperAgent — Hybrid Rust + On-Demand Python (31 Native Tools: Post-Edit Verification Guard, Doom-Loop Breaker, Auto-Lesson FTS5 Memory, Active Skill Playbook Injection across 500+ Skills, Role-Based Parallel Subagents, Provider Auto-Fallback, Graphify Rust Knowledge Graph, Scrapling Adaptive Web Extractor & HQ Design Studio Pro)"
 license = "MIT"
 
 [[bin]]
