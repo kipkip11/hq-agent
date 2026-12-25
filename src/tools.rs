@@ -801,24 +801,72 @@ pub async fn execute_tool(
     Ok(truncate_chars(&raw_out, MAX_TOOL_OUTPUT_CHARS))
 }
 
+/// Flexible string argument extractor with alias fallback (tolerates LLM parameter naming drift).
+pub fn arg_str<'a>(args: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    for k in keys {
+        if let Some(s) = args.get(*k).and_then(|v| v.as_str()) {
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// Flexible unsigned integer argument extractor (coerces JSON int, float, AND stringified `"2"`).
+pub fn arg_u64(args: &Value, keys: &[&str]) -> Option<u64> {
+    for k in keys {
+        if let Some(v) = args.get(*k) {
+            if let Some(n) = v.as_u64() {
+                return Some(n);
+            }
+            if let Some(f) = v.as_f64() {
+                if f.is_finite() && f >= 0.0 {
+                    return Some(f as u64);
+                }
+            }
+            if let Some(s) = v.as_str() {
+                if let Ok(n) = s.trim().parse::<u64>() {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Flexible boolean argument extractor (coerces JSON bool AND `"true"`/`"1"`/`"false"`/`"0"`).
+pub fn arg_bool(args: &Value, keys: &[&str]) -> Option<bool> {
+    for k in keys {
+        if let Some(v) = args.get(*k) {
+            if let Some(b) = v.as_bool() {
+                return Some(b);
+            }
+            if let Some(s) = v.as_str() {
+                match s.trim().to_lowercase().as_str() {
+                    "true" | "1" | "yes" => return Some(true),
+                    "false" | "0" | "no" => return Some(false),
+                    _ => {}
+                }
+            }
+            if let Some(n) = v.as_u64() {
+                return Some(n != 0);
+            }
+        }
+    }
+    None
+}
+
 fn exec_read_file(args: &Value, cwd: &str) -> Result<String, String> {
-    let raw_path = args
-        .get("path")
-        .and_then(|v| v.as_str())
+    let raw_path = arg_str(args, &["path", "file_path", "file"])
         .ok_or("Missing 'path'")?;
     let path = resolve_path(cwd, raw_path);
     let content = fs::read_to_string(&path)
         .map_err(|e| format!("Cannot read '{}': {e}", path.display()))?;
     let lines: Vec<&str> = content.lines().collect();
     let total = lines.len();
-    let start = args
-        .get("start_line")
-        .and_then(|v| v.as_u64())
+    let start = arg_u64(args, &["start_line", "from_line", "offset"])
         .map(|n| n.max(1) as usize)
         .unwrap_or(1);
-    let end = args
-        .get("end_line")
-        .and_then(|v| v.as_u64())
+    let end = arg_u64(args, &["end_line", "to_line"])
         .map(|n| n as usize)
         .unwrap_or_else(|| (start + 399).min(total.max(1)));
 
@@ -835,13 +883,9 @@ fn exec_read_file(args: &Value, cwd: &str) -> Result<String, String> {
 }
 
 fn exec_write_file(args: &Value, cwd: &str) -> Result<String, String> {
-    let raw_path = args
-        .get("path")
-        .and_then(|v| v.as_str())
+    let raw_path = arg_str(args, &["path", "file_path", "file"])
         .ok_or("Missing 'path'")?;
-    let content = args
-        .get("content")
-        .and_then(|v| v.as_str())
+    let content = arg_str(args, &["content", "text"])
         .ok_or("Missing 'content'")?;
     let path = resolve_path(cwd, raw_path);
     if let Some(parent) = path.parent() {
@@ -862,22 +906,13 @@ fn exec_write_file(args: &Value, cwd: &str) -> Result<String, String> {
 }
 
 fn exec_edit_file(args: &Value, cwd: &str) -> Result<String, String> {
-    let raw_path = args
-        .get("path")
-        .and_then(|v| v.as_str())
+    let raw_path = arg_str(args, &["path", "file_path", "file"])
         .ok_or("Missing 'path'")?;
-    let target = args
-        .get("target")
-        .and_then(|v| v.as_str())
+    let target = arg_str(args, &["target", "old_text", "old_str", "search"])
         .ok_or("Missing 'target'")?;
-    let replacement = args
-        .get("replacement")
-        .and_then(|v| v.as_str())
+    let replacement = arg_str(args, &["replacement", "new_text", "new_str", "replace"])
         .ok_or("Missing 'replacement'")?;
-    let replace_all = args
-        .get("replace_all")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let replace_all = arg_bool(args, &["replace_all", "all"]).unwrap_or(false);
 
     if target.is_empty() {
         return Err("'target' must not be empty".to_string());
@@ -909,10 +944,8 @@ fn exec_edit_file(args: &Value, cwd: &str) -> Result<String, String> {
 }
 
 fn exec_list_dir(args: &Value, cwd: &str) -> Result<String, String> {
-    let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
-    let max_depth = args
-        .get("max_depth")
-        .and_then(|v| v.as_u64())
+    let raw_path = arg_str(args, &["path", "dir", "directory"]).unwrap_or(".");
+    let max_depth = arg_u64(args, &["max_depth", "depth"])
         .map(|n| n.clamp(1, 4) as usize)
         .unwrap_or(2);
     let root = resolve_path(cwd, raw_path);
@@ -957,14 +990,10 @@ fn exec_list_dir(args: &Value, cwd: &str) -> Result<String, String> {
 }
 
 fn exec_search_files(args: &Value, cwd: &str) -> Result<String, String> {
-    let pattern = args
-        .get("pattern")
-        .and_then(|v| v.as_str())
+    let pattern = arg_str(args, &["pattern", "query", "regex"])
         .ok_or("Missing 'pattern'")?;
-    let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
-    let max_results = args
-        .get("max_results")
-        .and_then(|v| v.as_u64())
+    let raw_path = arg_str(args, &["path", "dir", "directory"]).unwrap_or(".");
+    let max_results = arg_u64(args, &["max_results", "limit"])
         .map(|n| n.clamp(1, 200) as usize)
         .unwrap_or(60);
 
@@ -1029,18 +1058,12 @@ fn exec_search_files(args: &Value, cwd: &str) -> Result<String, String> {
 }
 
 async fn exec_run_command(args: &Value, cwd: &str) -> Result<String, String> {
-    let command = args
-        .get("command")
-        .and_then(|v| v.as_str())
+    let command = arg_str(args, &["command", "cmd"])
         .ok_or("Missing 'command'")?;
-    let eff_cwd = args
-        .get("cwd")
-        .and_then(|v| v.as_str())
+    let eff_cwd = arg_str(args, &["cwd", "working_dir", "dir"])
         .map(|p| resolve_path(cwd, p))
         .unwrap_or_else(|| PathBuf::from(cwd));
-    let timeout_secs = args
-        .get("timeout_secs")
-        .and_then(|v| v.as_u64())
+    let timeout_secs = arg_u64(args, &["timeout_secs", "timeout"])
         .map(|n| n.clamp(5, 300))
         .unwrap_or(60);
 
@@ -1267,14 +1290,9 @@ fn strip_html(html: &str) -> String {
 }
 
 fn exec_memory_read(args: &Value, storage: &Storage) -> Result<String, String> {
-    let q = args.get("query").and_then(|v| v.as_str());
-    let include_episodes = args
-        .get("include_episodes")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-    let limit = args
-        .get("limit")
-        .and_then(|v| v.as_u64())
+    let q = arg_str(args, &["query", "q"]);
+    let include_episodes = arg_bool(args, &["include_episodes"]).unwrap_or(true);
+    let limit = arg_u64(args, &["limit"])
         .map(|n| n.clamp(1, 30) as usize)
         .unwrap_or(8);
 
@@ -1336,13 +1354,9 @@ fn exec_memory_write(args: &Value, storage: &Storage) -> Result<String, String> 
 }
 
 fn exec_session_search(args: &Value, storage: &Storage) -> Result<String, String> {
-    let query = args
-        .get("query")
-        .and_then(|v| v.as_str())
+    let query = arg_str(args, &["query", "q"])
         .ok_or("Missing 'query'")?;
-    let limit = args
-        .get("limit")
-        .and_then(|v| v.as_u64())
+    let limit = arg_u64(args, &["limit"])
         .map(|n| n.clamp(1, 50) as usize)
         .unwrap_or(15);
     let hits = storage.search_sessions(query, limit)?;
@@ -1375,6 +1389,37 @@ pub fn build_workspace_context(
         std::env::consts::ARCH,
         cwd
     );
+
+    // v5.5 Compact Top-Level Workspace Map (~80 tokens) so HQ Agent immediately sees sibling
+    // projects & files on Turn 1 instead of guessing or refusing.
+    if let Ok(read_dir) = fs::read_dir(cwd) {
+        let mut entries: Vec<String> = read_dir
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') || is_ignored_dir(&name) {
+                    return None;
+                }
+                let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                Some(if is_dir { format!("{name}/") } else { name })
+            })
+            .collect();
+        entries.sort();
+        if !entries.is_empty() {
+            let total = entries.len();
+            let shown: Vec<String> = entries.into_iter().take(25).collect();
+            let suffix = if total > 25 {
+                format!(" … (+{} mục)", total - 25)
+            } else {
+                String::new()
+            };
+            ctx.push_str(&format!(
+                "- Thư mục/tệp cấp 1 trong Workspace: {}{}\n",
+                shown.join(", "),
+                suffix
+            ));
+        }
+    }
 
     // Inject persistent SOUL.md (self-learning personality, preferences, learned rules)
     let soul = skills::read_soul_md();
@@ -1454,11 +1499,17 @@ pub fn build_workspace_context(
     let plugs = plugins::load_all_plugins();
     let enabled_plugs: Vec<_> = plugs.iter().filter(|(_, m)| m.enabled).collect();
     if !enabled_plugs.is_empty() {
+        let invoke_hint = if enabled_plugs.len() > 3 {
+            "gọi qua `mcp__hq_studio_vault__vault_list_plugins` / `vault_run_plugin` hoặc `plugin_manager`"
+        } else {
+            "dùng `plugin_manager` để tạo/nạp nóng plugin mới"
+        };
         ctx.push_str(&format!(
-            "\n[HQ Plugins đang bật: {} — dùng `plugin_manager` để tạo/nạp nóng plugin mới]\n",
-            enabled_plugs.len()
+            "\n[HQ Plugins đang bật: {} — {}]\n",
+            enabled_plugs.len(),
+            invoke_hint
         ));
-        for (_, m) in enabled_plugs.into_iter().take(12) {
+        for (_, m) in enabled_plugs.into_iter().take(10) {
             ctx.push_str(&format!("  * {}: {}\n", m.id, truncate_chars(&m.description, 100)));
         }
     }

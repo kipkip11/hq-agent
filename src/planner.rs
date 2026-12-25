@@ -1,25 +1,24 @@
 use crate::storage::{PlanStep, Storage};
+use crate::tools::{arg_str, arg_u64};
 use serde_json::Value;
 use uuid::Uuid;
 
 /// Structured multi-step Task Planner inspired by OpenManus PlanningFlow & DeerFlow.
 /// Persists plans in SQLite so complex audits/reports survive long sessions cleanly.
 pub fn exec_task_planner(args: &Value, storage: &Storage) -> Result<String, String> {
-    let action = args
-        .get("action")
-        .and_then(|v| v.as_str())
+    let action = arg_str(args, &["action", "op"])
         .unwrap_or("list")
         .trim()
         .to_lowercase();
 
     match action.as_str() {
         "create_plan" | "create" => {
-            let title = args
-                .get("title")
-                .and_then(|v| v.as_str())
+            let title = arg_str(args, &["title", "name"])
                 .ok_or("Missing 'title' for create_plan.")?
                 .trim();
-            let goal = args.get("goal").and_then(|v| v.as_str()).unwrap_or(title).trim();
+            let goal = arg_str(args, &["goal", "description"])
+                .unwrap_or(title)
+                .trim();
             let raw_steps = args
                 .get("steps")
                 .and_then(|v| v.as_array())
@@ -28,7 +27,12 @@ pub fn exec_task_planner(args: &Value, storage: &Storage) -> Result<String, Stri
                 .iter()
                 .enumerate()
                 .filter_map(|(i, v)| {
-                    let s = v.as_str().map(str::trim).filter(|x| !x.is_empty())?;
+                    let s = v
+                        .as_str()
+                        .or_else(|| v.get("title").and_then(|x| x.as_str()))
+                        .or_else(|| v.get("name").and_then(|x| x.as_str()))
+                        .map(str::trim)
+                        .filter(|x| !x.is_empty())?;
                     Some(PlanStep {
                         index: i + 1,
                         title: s.to_string(),
@@ -48,24 +52,20 @@ pub fn exec_task_planner(args: &Value, storage: &Storage) -> Result<String, Stri
             let rec = storage.save_plan(&id, title, goal, "active", &steps)?;
             Ok(format_plan(&rec))
         }
-        "update_step" => {
-            let id = args
-                .get("plan_id")
-                .or_else(|| args.get("id"))
-                .and_then(|v| v.as_str())
+        "update_step" | "update" => {
+            let id = arg_str(args, &["plan_id", "id"])
                 .ok_or("Missing 'plan_id' for update_step.")?
                 .trim();
-            let step_index = args
-                .get("step_index")
-                .and_then(|v| v.as_u64())
-                .ok_or("Missing 1-based 'step_index' for update_step.")? as usize;
-            let status = args
-                .get("status")
-                .and_then(|v| v.as_str())
+            let step_index = arg_u64(args, &["step_index", "step", "index"])
+                .ok_or("Missing 1-based 'step_index' (integer or numeric string) for update_step.")?
+                as usize;
+            let status = arg_str(args, &["status", "state"])
                 .unwrap_or("done")
                 .trim()
                 .to_lowercase();
-            let notes = args.get("notes").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let notes = arg_str(args, &["notes", "note", "summary"])
+                .unwrap_or("")
+                .trim();
 
             let mut rec = storage
                 .get_plan(id)?
@@ -93,17 +93,21 @@ pub fn exec_task_planner(args: &Value, storage: &Storage) -> Result<String, Stri
             let saved = storage.save_plan(&rec.id, &rec.title, &rec.goal, &rec.status, &rec.steps)?;
             Ok(format_plan(&saved))
         }
-        "get_plan" | "get" => {
-            let id = args
-                .get("plan_id")
-                .or_else(|| args.get("id"))
-                .and_then(|v| v.as_str())
-                .ok_or("Missing 'plan_id' for get_plan.")?
-                .trim();
-            let rec = storage
-                .get_plan(id)?
-                .ok_or_else(|| format!("Plan '{id}' not found."))?;
-            Ok(format_plan(&rec))
+        "get_plan" | "get" | "list_steps" | "steps" => {
+            if let Some(id) = arg_str(args, &["plan_id", "id"]).map(str::trim).filter(|s| !s.is_empty()) {
+                let rec = storage
+                    .get_plan(id)?
+                    .ok_or_else(|| format!("Plan '{id}' not found."))?;
+                return Ok(format_plan(&rec));
+            }
+            let plans = storage.list_plans()?;
+            if plans.is_empty() {
+                return Ok("No saved plans yet.".to_string());
+            }
+            if let Some(latest) = plans.first() {
+                return Ok(format_plan(latest));
+            }
+            Err("Missing 'plan_id' for get_plan.".to_string())
         }
         "list_plans" | "list" => {
             let plans = storage.list_plans()?;
@@ -125,10 +129,7 @@ pub fn exec_task_planner(args: &Value, storage: &Storage) -> Result<String, Stri
             Ok(out)
         }
         "complete_plan" | "complete" => {
-            let id = args
-                .get("plan_id")
-                .or_else(|| args.get("id"))
-                .and_then(|v| v.as_str())
+            let id = arg_str(args, &["plan_id", "id"])
                 .ok_or("Missing 'plan_id' for complete_plan.")?
                 .trim();
             let mut rec = storage
@@ -144,10 +145,7 @@ pub fn exec_task_planner(args: &Value, storage: &Storage) -> Result<String, Stri
             Ok(format_plan(&saved))
         }
         "delete_plan" | "delete" => {
-            let id = args
-                .get("plan_id")
-                .or_else(|| args.get("id"))
-                .and_then(|v| v.as_str())
+            let id = arg_str(args, &["plan_id", "id"])
                 .ok_or("Missing 'plan_id' for delete_plan.")?
                 .trim();
             storage.delete_plan(id)?;

@@ -252,6 +252,24 @@ pub fn soul_path() -> PathBuf {
     state_dir().join("hq_soul.md")
 }
 
+/// Seed a sharp default SOUL.md if missing/empty (never overwrites user customizations).
+pub fn ensure_default_soul_md() {
+    let p = soul_path();
+    let needs_seed = match fs::read_to_string(&p) {
+        Ok(text) => text.trim().is_empty(),
+        Err(_) => true,
+    };
+    if !needs_seed {
+        return;
+    }
+    let default_soul = "# HQ Agent Soul — Quy tắc Hành động & Phong cách\n\
+- Luôn ưu tiên hành động bằng công cụ thật (`list_dir`, `search_files`, `read_file`, `run_command`) trước khi trả lời về file, dự án, cổng localhost hay trạng thái hệ thống.\n\
+- Tuyệt đối không thoái thác kiểu \"tôi không phải công cụ build\" hoặc bảo người dùng tự gõ lệnh khi bản thân có tool chạy được.\n\
+- Sửa code tối giản, bảo toàn logic cũ, và luôn chạy build/test kiểm chứng trước khi kết luận.\n\
+- Trả lời thẳng trọng tâm, có dẫn chứng thật (đường dẫn file, phiên bản, output thực tế), không dài dòng lý thuyết.\n";
+    let _ = write_soul_md(default_soul);
+}
+
 pub fn read_soul_md() -> String {
     let p = soul_path();
     if let Ok(text) = fs::read_to_string(&p) {

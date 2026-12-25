@@ -678,10 +678,12 @@ impl AcpServer {
         let mut turn_actions: Vec<String> = Vec::new();
         let mut turn_files: Vec<String> = Vec::new();
         let mut last_assistant_reply = String::new();
-        // v5.4 Cognitive Self-Verification & Reflexion State
+        // v5.4 Cognitive Self-Verification & v5.5 Action-First Execution Guard State
         let mut edited_code_files: Vec<String> = Vec::new();
         let mut ran_verification = false;
         let mut verification_nudged = false;
+        let mut action_nudged = false;
+        let mut empty_retried = false;
         let mut failed_call_counts: HashMap<String, usize> = HashMap::new();
         let mut last_failed_tool: Option<(String, String)> = None;
         let mut active_provider = provider.clone();
@@ -873,6 +875,45 @@ impl AcpServer {
             }
 
             if turn.tool_calls.is_empty() {
+                // v5.5 Empty-Response Recovery Guard:
+                // Some reasoning/proxy models occasionally emit only `reasoning_content` and finish
+                // with empty text + 0 tool_calls. Never return a silent blank reply — retry once!
+                if turn.text.trim().is_empty()
+                    && !empty_retried
+                    && _step + 1 < max_turns
+                {
+                    empty_retried = true;
+                    messages.push(LlmMessage {
+                        role: "user".to_string(),
+                        content: "[Empty-Response Recovery] Phản hồi vừa rồi bị rỗng (chưa có văn bản và chưa có tool call). Hãy thực thi ngay bằng công cụ phù hợp (`list_dir`, `search_files`, `read_file`, `run_command`) hoặc trả lời rõ ràng cho người dùng.".to_string(),
+                        images: Vec::new(),
+                        tool_calls: Vec::new(),
+                        tool_call_id: None,
+                        tool_name: None,
+                    });
+                    continue;
+                }
+
+                // v5.5 Action-First Execution Guard:
+                // If user asked for a real local inspection/action (files, projects, localhost ports,
+                // builds, deployments, updates) and the model called 0 tools while deflecting/refusing,
+                // force ONE immediate corrective nudge so it investigates/executes with real tools!
+                if !action_nudged
+                    && _step + 1 < max_turns
+                    && needs_action_first_nudge(user_prompt, &turn.text, turn_actions.len())
+                {
+                    action_nudged = true;
+                    messages.push(LlmMessage {
+                        role: "user".to_string(),
+                        content: "[Action-First Execution Guard] Bạn chưa gọi bất kỳ công cụ nào nhưng lại đang trả lời thụ động/thoái thác hoặc yêu cầu người dùng tự chạy lệnh. Bạn CÓ ĐỦ công cụ thật (`list_dir`, `search_files`, `read_file`, `run_command`). Hãy lập tức dùng công cụ để kiểm tra thực tế trên Workspace/hệ thống và thực hiện đúng yêu cầu của người dùng thay vì giải thích lý thuyết.".to_string(),
+                        images: Vec::new(),
+                        tool_calls: Vec::new(),
+                        tool_call_id: None,
+                        tool_name: None,
+                    });
+                    continue;
+                }
+
                 // v5.4 Cognitive Post-Edit Verification Guard:
                 // If agent modified source code files but tried to finish without running any
                 // verification (test/build/lint/verify), gently nudge ONCE before allowing completion.
@@ -1365,4 +1406,52 @@ pub(crate) fn is_verification_tool_call(tool_name: &str, args: &Value) -> bool {
             .unwrap_or(false),
         _ => false,
     }
+}
+
+/// v5.5 Action-First Execution Guard:
+/// Detects when the user asked for a concrete local inspection/action on the machine/workspace,
+/// yet the model called 0 tools and responded with a passive refusal or buck-passing deflection.
+pub(crate) fn needs_action_first_nudge(user_prompt: &str, reply: &str, tools_called: usize) -> bool {
+    if tools_called > 0 {
+        return false;
+    }
+    let prompt_low = user_prompt.to_lowercase();
+    let reply_low = reply.to_lowercase();
+    if reply_low.trim().is_empty() {
+        return false;
+    }
+
+    const ACTION_SIGNALS: &[&str] = &[
+        "kiểm tra", "xem giúp", "xem thử", "đưa lên", "upload", "deploy", "build", "biên dịch",
+        "sửa ", "fix ", "tạo ", "chạy ", "khởi động", "cập nhật", "update", "xóa ", "dọn ",
+        "localhost:", "127.0.0.1", "http://", "cổng ", "port ", "dự án", "project", "thư mục",
+        "file ", "log ", "lỗi", "trạng thái", "status", "check ", "test ", "audit", "cài đặt",
+        "web update", "ota", "git ",
+    ];
+    let is_actionable = ACTION_SIGNALS.iter().any(|k| prompt_low.contains(k));
+    if !is_actionable {
+        return false;
+    }
+
+    const PASSIVE_DEFLECTIONS: &[&str] = &[
+        "không phải là công cụ",
+        "không phải công cụ",
+        "không thể trực tiếp",
+        "không có quyền truy cập",
+        "không thể truy cập",
+        "không thể tự động",
+        "không thể thực hiện trực tiếp",
+        "bạn hãy chạy",
+        "bạn có thể chạy",
+        "hãy chạy lệnh",
+        "hãy mở terminal",
+        "vui lòng chạy lệnh",
+        "tôi cần làm rõ",
+        "chưa rõ bạn muốn",
+        "i cannot directly",
+        "i am unable to access",
+        "please run the following command",
+        "you can run the following",
+    ];
+    PASSIVE_DEFLECTIONS.iter().any(|p| reply_low.contains(p))
 }

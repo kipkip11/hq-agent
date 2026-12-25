@@ -58,6 +58,7 @@ async fn main() {
     if args.iter().any(|a| a == "--check") {
         let cfg = HqAgentConfig::load_or_create();
         skills::ensure_builtin_master_skills();
+        skills::ensure_default_soul_md();
         let db = config::db_path();
         let db_ok = Storage::open(&db).is_ok();
         let resolved = cfg.resolve_provider_and_model(None);
@@ -114,6 +115,7 @@ async fn main() {
 
     let _ = HqAgentConfig::load_or_create();
     skills::ensure_builtin_master_skills();
+    skills::ensure_default_soul_md();
     let db_path = config::db_path();
     let storage = match Storage::open(&db_path) {
         Ok(s) => s,
@@ -798,7 +800,119 @@ mod tests {
         legacy.system_prompt = "Bạn là HQ Agent v5.0 — old prompt".to_string();
         legacy.save().expect("save legacy");
         let reloaded = HqAgentConfig::load_or_create();
-        assert!(reloaded.system_prompt.contains("HQ Agent v5.4"));
+        assert!(reloaded.system_prompt.contains("HQ Agent v5.5"));
+
+        std::env::remove_var("AGENT_COMMAND_STATE_DIR");
+    }
+
+    #[test]
+    fn test_v55_action_first_brain_coercion_and_schema_cap() {
+        let tmp = TempFileGuard::new("v55_brain");
+        std::fs::create_dir_all(tmp.0.join("ios_ota_server")).expect("mkdir ota");
+        std::fs::create_dir_all(tmp.0.join("hq_agent")).expect("mkdir hq");
+        std::env::set_var("AGENT_COMMAND_STATE_DIR", &tmp.0);
+
+        // 1. Legacy pre-v5.0 525-char prompt auto-upgrades to v5.5 + persists + seeds SOUL.md
+        let mut old_cfg = HqAgentConfig::default();
+        old_cfg.system_prompt = "Bạn là HQ Agent — trợ lý AI kỹ thuật tự trị chạy bằng Rust thuần.".to_string();
+        old_cfg.save().expect("save old");
+        let upgraded = HqAgentConfig::load_or_create();
+        assert!(upgraded.system_prompt.contains("HQ Agent v5.5"));
+        assert!(upgraded.system_prompt.contains("HÀNH ĐỘNG TRƯỚC"));
+        skills::ensure_default_soul_md();
+        assert!(skills::read_soul_md().contains("Action-First") || skills::read_soul_md().contains("công cụ thật"));
+
+        // 2. Tool Schema Explosion Guard: 52 plugin__* + 5 mcp__* stays <= 22 tools!
+        let mut all_tools = tools::builtin_tool_defs();
+        for i in 0..5 {
+            all_tools.push(providers::LlmToolDef {
+                name: format!("mcp__hq_studio_vault__tool_{i}"),
+                description: "vault mcp".to_string(),
+                parameters: json!({"type": "object", "properties": {}}),
+            });
+        }
+        for i in 0..52 {
+            all_tools.push(providers::LlmToolDef {
+                name: format!("plugin__skill_demo_{i}"),
+                description: "compiled skill plugin".to_string(),
+                parameters: json!({"type": "object", "properties": {}}),
+            });
+        }
+        let mut active = std::collections::HashSet::new();
+        active.insert("skills_plugins".to_string());
+        let filtered = token_opt::filter_tools_for_groups(&all_tools, &active);
+        assert!(
+            filtered.len() <= 22,
+            "expected <= 22 tools after schema cap, got {}",
+            filtered.len()
+        );
+        assert!(filtered.iter().any(|t| t.name == "mcp__hq_studio_vault__tool_0"));
+        assert!(!filtered.iter().any(|t| t.name.starts_with("plugin__")));
+
+        // 3. Flexible arg coercion & planner string step_index + list_steps alias
+        assert_eq!(tools::arg_u64(&json!({"step_index": "2"}), &["step_index"]), Some(2));
+        assert_eq!(tools::arg_u64(&json!({"step": 3}), &["step_index", "step"]), Some(3));
+        assert_eq!(tools::arg_bool(&json!({"replace_all": "true"}), &["replace_all"]), Some(true));
+        let st = Storage::open(&tmp.0.join("v55.db")).expect("open db");
+        let created = planner::exec_task_planner(
+            &json!({
+                "action": "create_plan",
+                "title": "OTA Release",
+                "steps": ["Check port 8989", "Build zip", "Upload"]
+            }),
+            &st,
+        )
+        .expect("create plan");
+        let plan_id = created
+            .split('`')
+            .nth(1)
+            .expect("plan id")
+            .to_string();
+        let updated = planner::exec_task_planner(
+            &json!({
+                "action": "update_step",
+                "plan_id": plan_id,
+                "step_index": "2",
+                "status": "done",
+                "notes": "String step_index coerced!"
+            }),
+            &st,
+        )
+        .expect("update_step with string step_index");
+        assert!(updated.contains("2. [x] Build zip"));
+        let listed = planner::exec_task_planner(
+            &json!({"action": "list_steps", "plan_id": plan_id}),
+            &st,
+        )
+        .expect("list_steps alias");
+        assert!(listed.contains("OTA Release"));
+
+        // 4. Compact Workspace Map lists sibling project directories
+        let ws = tools::build_workspace_context(
+            &tmp.0.display().to_string(),
+            false,
+            &st,
+            "Kiểm tra dự án web update",
+        );
+        assert!(ws.contains("ios_ota_server/"));
+        assert!(ws.contains("hq_agent/"));
+
+        // 5. Action-First Execution Guard triggers ONLY on 0-tool passive deflection
+        assert!(acp::needs_action_first_nudge(
+            "đưa dự án đã update lên web update cổng http://localhost:8989",
+            "Tôi là HQ Agent - không phải là công cụ build hay deploy. Bạn hãy chạy lệnh trong terminal.",
+            0
+        ));
+        assert!(!acp::needs_action_first_nudge(
+            "đưa dự án đã update lên web update cổng http://localhost:8989",
+            "Tôi không thể trực tiếp làm.",
+            2
+        ));
+        assert!(!acp::needs_action_first_nudge(
+            "Xin chào bạn khỏe không?",
+            "Chào bạn! Tôi có thể giúp gì?",
+            0
+        ));
 
         std::env::remove_var("AGENT_COMMAND_STATE_DIR");
     }

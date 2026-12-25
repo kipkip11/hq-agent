@@ -122,7 +122,15 @@ pub fn detect_intent_groups(prompt: &str) -> HashSet<String> {
     active
 }
 
-/// Filter the full tool list to Core Tools + active groups + any MCP/Plugin tools (if few or requested).
+/// Filter the full tool list to Core Tools + active groups + bounded MCP/Plugin tools.
+///
+/// v5.5 Tool Schema Explosion Guard:
+/// - Compact MCP servers (<= 12 tools, e.g. `mcp__hq_studio_vault__*` = 5 tools) are kept
+///   available on every turn so Repo/Plugin Vault works immediately without extra roundtrips.
+/// - `plugin__*` schemas are NEVER bulk-dumped when there are > 3 plugins (e.g. 52 compiled
+///   plugins would bloat the LLM payload to 70+ schemas and crush tool-calling accuracy!).
+///   Instead, large plugin libraries are invoked cleanly via `mcp__hq_studio_vault__vault_run_plugin`
+///   or `plugin_manager`.
 pub fn filter_tools_for_groups(
     all_tools: &[LlmToolDef],
     active_groups: &HashSet<String>,
@@ -136,19 +144,32 @@ pub fn filter_tools_for_groups(
         }
     }
     let include_all = active_groups.contains("all");
-    let custom_count = all_tools
+    let mcp_count = all_tools
         .iter()
-        .filter(|t| t.name.starts_with("mcp__") || t.name.starts_with("plugin__"))
+        .filter(|t| t.name.starts_with("mcp__"))
         .count();
-    let include_custom = include_all || active_groups.contains("skills_plugins") || custom_count <= 6;
+    let plugin_count = all_tools
+        .iter()
+        .filter(|t| t.name.starts_with("plugin__"))
+        .count();
+
+    let include_mcp = include_all || mcp_count <= 12 || active_groups.contains("skills_plugins");
+    let include_plugins = if include_all {
+        plugin_count <= 8
+    } else {
+        plugin_count <= 3
+    };
 
     all_tools
         .iter()
         .filter(|t| {
-            include_all
-                || allowed.contains(t.name.as_str())
-                || (include_custom
-                    && (t.name.starts_with("mcp__") || t.name.starts_with("plugin__")))
+            if t.name.starts_with("plugin__") {
+                return include_plugins;
+            }
+            if t.name.starts_with("mcp__") {
+                return include_mcp;
+            }
+            include_all || allowed.contains(t.name.as_str())
         })
         .cloned()
         .collect()
