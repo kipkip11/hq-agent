@@ -112,23 +112,31 @@ fn safe_ident(s: &str) -> String {
         .collect()
 }
 
+pub fn studio_vault_plugins_dir() -> PathBuf {
+    state_dir().join("studio_vault").join("plugins")
+}
+
 pub fn load_all_plugins() -> Vec<(PathBuf, PluginManifest)> {
-    let root = hq_plugins_dir();
     let mut out = Vec::new();
-    let Ok(entries) = fs::read_dir(&root) else {
-        return out;
-    };
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        if !dir.is_dir() {
-            continue;
-        }
-        let manifest_path = dir.join("plugin.json");
-        let Ok(raw) = fs::read_to_string(&manifest_path) else {
+    let mut seen = std::collections::HashSet::new();
+    for root in [studio_vault_plugins_dir(), hq_plugins_dir()] {
+        let Ok(entries) = fs::read_dir(&root) else {
             continue;
         };
-        if let Ok(manifest) = serde_json::from_str::<PluginManifest>(&raw) {
-            out.push((dir, manifest));
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let manifest_path = dir.join("plugin.json");
+            let Ok(raw) = fs::read_to_string(&manifest_path) else {
+                continue;
+            };
+            if let Ok(manifest) = serde_json::from_str::<PluginManifest>(&raw) {
+                if seen.insert(manifest.id.clone()) {
+                    out.push((dir, manifest));
+                }
+            }
         }
     }
     out.sort_by(|a, b| a.1.id.cmp(&b.1.id));

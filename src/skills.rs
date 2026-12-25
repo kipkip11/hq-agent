@@ -334,9 +334,14 @@ fn parse_frontmatter_meta(content: &str, fallback_name: &str) -> (String, String
     (name, desc)
 }
 
+pub fn studio_vault_skills_dir() -> PathBuf {
+    state_dir().join("studio_vault").join("skills")
+}
+
 pub fn discover_all_skills() -> Vec<SkillInfo> {
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     let roots: Vec<(PathBuf, &str, bool, usize)> = vec![
+        (studio_vault_skills_dir(), "vault", true, 3),
         (hq_skills_dir(), "hq", true, 3),
         (home.join(".agents").join("skills"), "agents", false, 3),
         (home.join(".hermes").join("skills"), "hermes", false, 4),
