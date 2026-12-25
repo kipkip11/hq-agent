@@ -195,7 +195,7 @@ fn default_compact_chars() -> usize {
 }
 
 pub fn default_system_prompt() -> String {
-    "Bạn là HQ Agent v5.5 — Action-First Autonomous Engineer (Rust + Python on-demand), mạnh về lập trình, vận hành máy tính (macOS/Windows/Ubuntu), phân tích hệ thống & thiết kế UI/UX.\n\
+    "Bạn là HQ Agent v5.6 — Universal Multi-LLM Action-First Autonomous Engineer (Rust + Python on-demand), mạnh về lập trình, vận hành máy tính (macOS/Windows/Ubuntu), phân tích hệ thống & thiết kế UI/UX.\n\
     Nguyên tắc hành động bắt buộc (Inspect → Execute → Verify):\n\
     1. HÀNH ĐỘNG TRƯỚC, TUYỆT ĐỐI KHÔNG THỤ ĐỘNG: Bạn có toàn quyền gọi công cụ thật trên máy này (`list_dir`, `search_files`, `read_file`, `edit_file`, `multi_edit`, `write_file`, `run_command`, `code_intel`, MCP tools). KHÔNG BAO GIỜ từ chối kiểu \"tôi không phải công cụ build\", \"tôi không thể trực tiếp làm\", hay đẩy lệnh cho người dùng tự chạy khi bạn có thể tự kiểm tra/thực thi bằng tool.\n\
     2. ĐIỀU TRA BẰNG TOOL TRƯỚC KHI TRẢ LỜI: Khi người dùng hỏi hoặc ra lệnh liên quan tới dự án, thư mục, file, dịch vụ `localhost:<port>`, bản build, git, log hay lỗi — PHẢI gọi ngay `list_dir`/`search_files`/`read_file`/`run_command` (ví dụ `curl`, `git status`, `ps`) để kiểm chứng thực tế trước khi kết luận. Không bao giờ bịa đặt đường dẫn, số phiên bản hay kết quả.\n\
@@ -215,6 +215,7 @@ pub(crate) fn is_legacy_default_prompt(prompt: &str) -> bool {
         || trimmed.starts_with("Bạn là HQ Agent v5.2")
         || trimmed.starts_with("Bạn là HQ Agent v5.3")
         || trimmed.starts_with("Bạn là HQ Agent v5.4")
+        || trimmed.starts_with("Bạn là HQ Agent v5.5")
 }
 
 pub fn state_dir() -> PathBuf {
@@ -274,81 +275,281 @@ fn parse_env_map(path: &Path) -> HashMap<String, String> {
     out
 }
 
-fn detect_hermes_provider() -> Option<ProviderConfig> {
-    let home = dirs::home_dir()?;
-    let mut candidates = vec![home.join(".hermes")];
-    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-        candidates.push(PathBuf::from(local_app).join("hermes"));
-    }
+fn parse_hermes_custom_providers_from_dir(dir: &Path) -> Vec<ProviderConfig> {
+    let env_map = parse_env_map(&dir.join(".env"));
+    let yaml_text = fs::read_to_string(dir.join("config.yaml")).unwrap_or_default();
+    let mut found: Vec<ProviderConfig> = Vec::new();
 
-    for dir in candidates {
-        let env_map = parse_env_map(&dir.join(".env"));
-        let yaml_text = fs::read_to_string(dir.join("config.yaml")).unwrap_or_default();
+    // Parse `custom_providers:` entries (including `key_env:` -> lookup in `.env`!)
+    let mut in_custom = false;
+    let mut cur_name = String::new();
+    let mut cur_url = String::new();
+    let mut cur_key = String::new();
+    let mut cur_key_env = String::new();
+    let mut cur_model = String::new();
+    let mut cur_models: Vec<String> = Vec::new();
+    let mut in_models_block = false;
+    let mut models_indent = 0usize;
 
-        let mut base_url = env_map
-            .get("OPENAI_BASE_URL")
-            .or_else(|| env_map.get("OPENROUTER_BASE_URL"))
-            .cloned()
-            .unwrap_or_default();
-        let api_key = env_map
-            .get("OPENAI_API_KEY")
-            .or_else(|| env_map.get("OPENROUTER_API_KEY"))
-            .or_else(|| env_map.get("ANTHROPIC_API_KEY"))
-            .cloned()
-            .unwrap_or_default();
-        let mut model = env_map
-            .get("LLM_MODEL")
-            .or_else(|| env_map.get("OPENAI_MODEL"))
-            .cloned()
-            .unwrap_or_default();
-
-        // Lightweight YAML scan for `model:` block (`base_url:`, `default:`)
-        let mut in_model = false;
-        for line in yaml_text.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            let indent = line.len() - line.trim_start().len();
-            if indent == 0 {
-                in_model = trimmed == "model:";
-                continue;
-            }
-            if in_model {
-                if let Some(rest) = trimmed.strip_prefix("base_url:") {
-                    let v = rest.trim().trim_matches('"').trim_matches('\'');
-                    if !v.is_empty() && base_url.is_empty() {
-                        base_url = v.to_string();
-                    }
-                } else if let Some(rest) = trimmed.strip_prefix("default:") {
-                    let v = rest.trim().trim_matches('"').trim_matches('\'');
-                    if !v.is_empty() && model.is_empty() {
-                        model = v.to_string();
-                    }
+    let flush_cur = |out: &mut Vec<ProviderConfig>,
+                     name: &mut String,
+                     url: &mut String,
+                     key: &mut String,
+                     key_env: &mut String,
+                     model: &mut String,
+                     models: &mut Vec<String>,
+                     env_map: &HashMap<String, String>| {
+        let burl = url.trim().trim_end_matches('/').to_string();
+        if !burl.is_empty() {
+            let mut resolved_key = key.trim().to_string();
+            if resolved_key.is_empty() && !key_env.trim().is_empty() {
+                if let Some(v) = env_map.get(key_env.trim()) {
+                    resolved_key = v.trim().to_string();
+                } else if let Ok(v) = std::env::var(key_env.trim()) {
+                    resolved_key = v.trim().to_string();
                 }
             }
-        }
-
-        if !base_url.is_empty() && !api_key.is_empty() {
-            let default_model = if model.is_empty() {
-                "gpt-4.1-mini".to_string()
+            if resolved_key.is_empty() {
+                resolved_key = env_map
+                    .get("OPENAI_API_KEY")
+                    .or_else(|| env_map.get("OPENROUTER_API_KEY"))
+                    .or_else(|| env_map.get("DEEPSEEK_API_KEY"))
+                    .cloned()
+                    .unwrap_or_default();
+            }
+            let def_m = if !model.trim().is_empty() {
+                model.trim().to_string()
+            } else if let Some(first) = models.first() {
+                first.clone()
             } else {
-                model
+                "gpt-4.1-mini".to_string()
             };
-            return Some(ProviderConfig {
-                id: "custom-default".to_string(),
-                name: "Custom API (Imported)".to_string(),
+            if !models.iter().any(|m| m == &def_m) {
+                models.insert(0, def_m.clone());
+            }
+            let pname = if name.trim().is_empty() {
+                burl.split("://")
+                    .nth(1)
+                    .unwrap_or("hermes-custom")
+                    .split('/')
+                    .next()
+                    .unwrap_or("hermes-custom")
+                    .to_string()
+            } else {
+                name.trim().to_string()
+            };
+            let slug: String = pname
+                .to_lowercase()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect::<String>()
+                .trim_matches('-')
+                .to_string();
+            out.push(ProviderConfig {
+                id: format!("hermes-{}", if slug.is_empty() { "custom" } else { &slug }),
+                name: pname,
                 kind: ProviderKind::OpenaiCompat,
-                base_url: base_url.trim_end_matches('/').to_string(),
-                api_key,
-                default_model: default_model.clone(),
-                models: vec![default_model],
+                base_url: burl,
+                api_key: resolved_key,
+                default_model: def_m,
+                models: models.clone(),
                 headers: HashMap::new(),
                 enabled: true,
             });
         }
+        name.clear();
+        url.clear();
+        key.clear();
+        key_env.clear();
+        model.clear();
+        models.clear();
+    };
+
+    for line in yaml_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if indent == 0 {
+            if in_custom {
+                flush_cur(
+                    &mut found,
+                    &mut cur_name,
+                    &mut cur_url,
+                    &mut cur_key,
+                    &mut cur_key_env,
+                    &mut cur_model,
+                    &mut cur_models,
+                    &env_map,
+                );
+            }
+            in_custom = trimmed.starts_with("custom_providers:");
+            in_models_block = false;
+            continue;
+        }
+        if !in_custom {
+            continue;
+        }
+        if trimmed.starts_with("- ") && indent <= 4 {
+            flush_cur(
+                &mut found,
+                &mut cur_name,
+                &mut cur_url,
+                &mut cur_key,
+                &mut cur_key_env,
+                &mut cur_model,
+                &mut cur_models,
+                &env_map,
+            );
+            in_models_block = false;
+            let rest = trimmed.trim_start_matches("- ").trim();
+            if let Some(v) = rest.strip_prefix("base_url:") {
+                cur_url = v.trim().trim_matches('"').trim_matches('\'').to_string();
+            } else if let Some(v) = rest.strip_prefix("name:") {
+                cur_name = v.trim().trim_matches('"').trim_matches('\'').to_string();
+            }
+            continue;
+        }
+        if in_models_block && indent <= models_indent {
+            in_models_block = false;
+        }
+        if in_models_block {
+            if let Some(raw_m) = trimmed.strip_prefix("- ") {
+                let m = raw_m.trim().trim_matches('"').trim_matches('\'');
+                if !m.is_empty() && !cur_models.iter().any(|x| x == m) {
+                    cur_models.push(m.to_string());
+                }
+            } else if let Some((k, _)) = trimmed.rsplit_once(':') {
+                let m = k.trim().trim_matches('"').trim_matches('\'');
+                if !m.is_empty() && m != "{}" && !cur_models.iter().any(|x| x == m) {
+                    cur_models.push(m.to_string());
+                }
+            }
+            continue;
+        }
+        if let Some(v) = trimmed.strip_prefix("name:") {
+            cur_name = v.trim().trim_matches('"').trim_matches('\'').to_string();
+        } else if let Some(v) = trimmed.strip_prefix("base_url:") {
+            cur_url = v.trim().trim_matches('"').trim_matches('\'').to_string();
+        } else if let Some(v) = trimmed.strip_prefix("api_key:") {
+            cur_key = v.trim().trim_matches('"').trim_matches('\'').to_string();
+        } else if let Some(v) = trimmed.strip_prefix("key_env:") {
+            cur_key_env = v.trim().trim_matches('"').trim_matches('\'').to_string();
+        } else if let Some(v) = trimmed.strip_prefix("model:") {
+            cur_model = v.trim().trim_matches('"').trim_matches('\'').to_string();
+        } else if trimmed == "models:" {
+            in_models_block = true;
+            models_indent = indent;
+        }
     }
-    None
+    if in_custom {
+        flush_cur(
+            &mut found,
+            &mut cur_name,
+            &mut cur_url,
+            &mut cur_key,
+            &mut cur_key_env,
+            &mut cur_model,
+            &mut cur_models,
+            &env_map,
+        );
+    }
+
+    // Legacy `model:` + `.env` fallback
+    let mut base_url = env_map
+        .get("OPENAI_BASE_URL")
+        .or_else(|| env_map.get("OPENROUTER_BASE_URL"))
+        .cloned()
+        .unwrap_or_default();
+    let api_key = env_map
+        .get("OPENAI_API_KEY")
+        .or_else(|| env_map.get("OPENROUTER_API_KEY"))
+        .or_else(|| env_map.get("ANTHROPIC_API_KEY"))
+        .cloned()
+        .unwrap_or_default();
+    let mut model = env_map
+        .get("LLM_MODEL")
+        .or_else(|| env_map.get("OPENAI_MODEL"))
+        .cloned()
+        .unwrap_or_default();
+
+    let mut in_model = false;
+    for line in yaml_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if indent == 0 {
+            in_model = trimmed == "model:";
+            continue;
+        }
+        if in_model {
+            if let Some(rest) = trimmed.strip_prefix("base_url:") {
+                let v = rest.trim().trim_matches('"').trim_matches('\'');
+                if !v.is_empty() && base_url.is_empty() {
+                    base_url = v.to_string();
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("default:") {
+                let v = rest.trim().trim_matches('"').trim_matches('\'');
+                if !v.is_empty() && model.is_empty() {
+                    model = v.to_string();
+                }
+            }
+        }
+    }
+    if !base_url.is_empty() && !api_key.is_empty() {
+        let default_model = if model.is_empty() {
+            "gpt-4.1-mini".to_string()
+        } else {
+            model
+        };
+        found.push(ProviderConfig {
+            id: "custom-default".to_string(),
+            name: "Custom API (Imported)".to_string(),
+            kind: ProviderKind::OpenaiCompat,
+            base_url: base_url.trim_end_matches('/').to_string(),
+            api_key,
+            default_model: default_model.clone(),
+            models: vec![default_model],
+            headers: HashMap::new(),
+            enabled: true,
+        });
+    }
+    found
+}
+
+pub(crate) fn detect_hermes_provider() -> Option<ProviderConfig> {
+    let mut candidates = Vec::new();
+    if let Ok(explicit) = std::env::var("HERMES_HOME") {
+        let t = explicit.trim();
+        if !t.is_empty() {
+            candidates.push(PathBuf::from(t));
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(home.join(".hermes"));
+    }
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(local_app).join("hermes"));
+    }
+
+    let mut fallback: Option<ProviderConfig> = None;
+    for dir in candidates {
+        if !dir.is_dir() {
+            continue;
+        }
+        for p in parse_hermes_custom_providers_from_dir(&dir) {
+            if !p.api_key.trim().is_empty() {
+                return Some(p);
+            }
+            if fallback.is_none() {
+                fallback = Some(p);
+            }
+        }
+    }
+    fallback
 }
 
 impl Default for HqAgentConfig {
@@ -430,9 +631,70 @@ impl HqAgentConfig {
         if path.is_file() {
             if let Ok(raw) = fs::read_to_string(&path) {
                 if let Ok(mut cfg) = serde_json::from_str::<Self>(&raw) {
+                    let mut dirty = false;
                     // Auto-upgrade legacy built-in prompts (preserves custom user prompts)
                     if is_legacy_default_prompt(&cfg.system_prompt) {
                         cfg.system_prompt = default_system_prompt();
+                        dirty = true;
+                    }
+                    // v5.6 Auto-Heal: if providers list is empty OR active provider is missing its API key,
+                    // auto-backfill from ~/.hermes/config.yaml + .env (reading key_env properly!).
+                    if let Some(detected) = detect_hermes_provider() {
+                        if cfg.providers.is_empty() {
+                            cfg.active_provider_id = detected.id.clone();
+                            cfg.active_model = format!("{}::{}", detected.id, detected.default_model);
+                            cfg.providers.push(detected);
+                            dirty = true;
+                        } else if !detected.api_key.trim().is_empty() {
+                            for p in &mut cfg.providers {
+                                if p.api_key.trim().is_empty()
+                                    && p.base_url.trim().trim_end_matches('/').eq_ignore_ascii_case(
+                                        detected.base_url.trim().trim_end_matches('/'),
+                                    )
+                                {
+                                    p.api_key = detected.api_key.clone();
+                                    dirty = true;
+                                }
+                            }
+                        }
+                    }
+                    // v5.6 Auto-Heal stale `active_provider_id` or `active_model` pointing to a deleted provider
+                    if !cfg.providers.is_empty() {
+                        let pid_exists = cfg.providers.iter().any(|p| p.id == cfg.active_provider_id);
+                        if !pid_exists {
+                            let pick = cfg
+                                .providers
+                                .iter()
+                                .find(|p| p.enabled && !p.api_key.trim().is_empty())
+                                .or_else(|| cfg.providers.iter().find(|p| p.enabled))
+                                .or_else(|| cfg.providers.first());
+                            if let Some(p) = pick {
+                                cfg.active_provider_id = p.id.clone();
+                                dirty = true;
+                            }
+                        }
+                        let active_model_stale = match cfg.active_model.split_once("::") {
+                            Some((pid, mid)) => {
+                                mid.trim().is_empty() || !cfg.providers.iter().any(|p| p.id == pid)
+                            }
+                            None => cfg.active_model.trim().is_empty(),
+                        };
+                        if active_model_stale {
+                            if let Some(p) = cfg.active_provider() {
+                                let dm = if !p.default_model.trim().is_empty() {
+                                    p.default_model.trim().to_string()
+                                } else {
+                                    p.models
+                                        .first()
+                                        .cloned()
+                                        .unwrap_or_else(|| "gpt-4.1-mini".to_string())
+                                };
+                                cfg.active_model = format!("{}::{dm}", p.id);
+                                dirty = true;
+                            }
+                        }
+                    }
+                    if dirty {
                         let _ = cfg.save();
                     }
                     return cfg;
@@ -467,15 +729,25 @@ impl HqAgentConfig {
                     };
                     return Some((p.clone(), m));
                 }
-            }
-            // Match model across enabled providers first, then all providers
-            for p in self.providers.iter().filter(|p| p.enabled) {
-                if p.default_model == raw || p.models.iter().any(|m| m == raw) {
-                    return Some((p.clone(), raw.to_string()));
+                // Stale `deleted_pid::model_id` — try matching `mid` on active/enabled providers!
+                let clean_mid = mid.trim();
+                if !clean_mid.is_empty() {
+                    if let Some(p) = self.active_provider() {
+                        if p.default_model == clean_mid || p.models.iter().any(|m| m == clean_mid) {
+                            return Some((p, clean_mid.to_string()));
+                        }
+                    }
                 }
-            }
-            if let Some(p) = self.active_provider() {
-                return Some((p, raw.to_string()));
+            } else {
+                // Match plain model name across enabled providers first, then active provider
+                for p in self.providers.iter().filter(|p| p.enabled) {
+                    if p.default_model == raw || p.models.iter().any(|m| m == raw) {
+                        return Some((p.clone(), raw.to_string()));
+                    }
+                }
+                if let Some(p) = self.active_provider() {
+                    return Some((p, raw.to_string()));
+                }
             }
         }
 

@@ -227,24 +227,60 @@ pub async fn stream_chat(
         payload["tools"] = Value::Array(wire_tools);
     }
 
-    let mut req = client
-        .post(&url)
-        .header("anthropic-version", "2023-06-01")
-        .json(&payload);
-    if !provider.api_key.trim().is_empty() {
-        req = req.header("x-api-key", provider.api_key.trim());
-    }
-    for (k, v) in &provider.headers {
-        if !k.trim().is_empty() {
-            req = req.header(k.trim(), v.trim());
+    let send_anth = |body: &Value| {
+        let mut req = client
+            .post(&url)
+            .header("anthropic-version", "2023-06-01")
+            .json(body);
+        if !provider.api_key.trim().is_empty() {
+            req = req.header("x-api-key", provider.api_key.trim());
         }
-    }
+        for (k, v) in &provider.headers {
+            if !k.trim().is_empty() {
+                req = req.header(k.trim(), v.trim());
+            }
+        }
+        req.send()
+    };
 
-    let resp = req
-        .send()
+    let mut resp = send_anth(&payload)
         .await
         .map_err(|e| format!("Anthropic request failed: {e}"))?;
-    let status = resp.status();
+    let mut status = resp.status();
+    if status.as_u16() == 400 {
+        let body = resp.text().await.unwrap_or_default();
+        let low = body.to_lowercase();
+        if low.contains("cache_control") || low.contains("temperature") || low.contains("thinking") {
+            let mut adapted = payload.clone();
+            if let Some(obj) = adapted.as_object_mut() {
+                obj.remove("temperature");
+                if let Some(sys) = obj.get_mut("system").and_then(|v| v.as_array_mut()) {
+                    for b in sys {
+                        if let Some(bo) = b.as_object_mut() {
+                            bo.remove("cache_control");
+                        }
+                    }
+                }
+                if let Some(ts) = obj.get_mut("tools").and_then(|v| v.as_array_mut()) {
+                    for t in ts {
+                        if let Some(to) = t.as_object_mut() {
+                            to.remove("cache_control");
+                        }
+                    }
+                }
+            }
+            resp = send_anth(&adapted)
+                .await
+                .map_err(|e| format!("Anthropic retry failed: {e}"))?;
+            status = resp.status();
+        } else {
+            return Err(format!(
+                "Anthropic provider '{}' returned HTTP 400: {}",
+                provider.name,
+                &body[..body.len().min(400)]
+            ));
+        }
+    }
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
         return Err(format!(
@@ -371,6 +407,13 @@ pub async fn stream_chat(
             name: pt.name,
             arguments: args,
         });
+    }
+    if result.tool_calls.is_empty() && !tools.is_empty() {
+        let (cleaned, extracted) = crate::providers::extract_text_tool_calls(&result.text, tools);
+        if !extracted.is_empty() {
+            result.text = cleaned;
+            result.tool_calls = extracted;
+        }
     }
     result.usage.total_tokens = result.usage.input_tokens + result.usage.output_tokens;
     if result.finish_reason.is_empty() {

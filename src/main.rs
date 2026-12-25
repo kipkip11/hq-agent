@@ -800,7 +800,7 @@ mod tests {
         legacy.system_prompt = "Bạn là HQ Agent v5.0 — old prompt".to_string();
         legacy.save().expect("save legacy");
         let reloaded = HqAgentConfig::load_or_create();
-        assert!(reloaded.system_prompt.contains("HQ Agent v5.5"));
+        assert!(reloaded.system_prompt.contains("HQ Agent v5.6"));
 
         std::env::remove_var("AGENT_COMMAND_STATE_DIR");
     }
@@ -817,7 +817,7 @@ mod tests {
         old_cfg.system_prompt = "Bạn là HQ Agent — trợ lý AI kỹ thuật tự trị chạy bằng Rust thuần.".to_string();
         old_cfg.save().expect("save old");
         let upgraded = HqAgentConfig::load_or_create();
-        assert!(upgraded.system_prompt.contains("HQ Agent v5.5"));
+        assert!(upgraded.system_prompt.contains("HQ Agent v5.6"));
         assert!(upgraded.system_prompt.contains("HÀNH ĐỘNG TRƯỚC"));
         skills::ensure_default_soul_md();
         assert!(skills::read_soul_md().contains("Action-First") || skills::read_soul_md().contains("công cụ thật"));
@@ -914,6 +914,108 @@ mod tests {
             0
         ));
 
+        std::env::remove_var("AGENT_COMMAND_STATE_DIR");
+    }
+
+    #[test]
+    fn test_v56_universal_llm_wire_and_fallback_parser() {
+        let tmp = TempFileGuard::new("v56_universal");
+        std::fs::create_dir_all(&tmp.0).expect("mkdir");
+        std::env::set_var("AGENT_COMMAND_STATE_DIR", &tmp.0);
+
+        // 1. Model tier & reasoning detection
+        assert!(providers::is_openai_reasoning_model("o3-mini"));
+        assert!(providers::is_openai_reasoning_model("openai/gpt-5"));
+        assert!(!providers::is_openai_reasoning_model("agy::gemini-4-neon-high"));
+        assert!(providers::is_compact_or_weak_model("AI"));
+        assert!(providers::is_compact_or_weak_model("openrouter::nvidia/nemotron-3-ultra:free"));
+        assert!(providers::is_compact_or_weak_model("qwen2.5-coder:14b"));
+        assert!(!providers::is_compact_or_weak_model("agy::claude-opus-5-5-high"));
+
+        // 2. Gemini JSON schema sanitizer strips additionalProperties/$schema/default
+        let dirty_schema = json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "path": {"type": "string", "default": ".", "title": "Path"}
+            },
+            "required": ["path"]
+        });
+        let clean_schema = providers::sanitize_gemini_schema(&dirty_schema);
+        assert!(clean_schema.get("$schema").is_none());
+        assert!(clean_schema.get("additionalProperties").is_none());
+        assert!(clean_schema.pointer("/properties/path/default").is_none());
+        assert_eq!(clean_schema.pointer("/properties/path/type").and_then(|v| v.as_str()), Some("string"));
+
+        // 3. Text-embedded tool call parser supports <tool_call>, <function=...>, and ```json```
+        let allowed = tools::builtin_tool_defs();
+        let (c1, tc1) = providers::extract_text_tool_calls(
+            "Checking now.\n<tool_call>{\"name\": \"list_dir\", \"arguments\": {\"path\": \"/tmp\"}}</tool_call>",
+            &allowed,
+        );
+        assert_eq!(tc1.len(), 1);
+        assert_eq!(tc1[0].name, "list_dir");
+        assert_eq!(tc1[0].arguments["path"], "/tmp");
+        assert_eq!(c1, "Checking now.");
+
+        let (_, tc2) = providers::extract_text_tool_calls(
+            "<function=run_command>{\"command\": \"echo hi\"}</function>",
+            &allowed,
+        );
+        assert_eq!(tc2.len(), 1);
+        assert_eq!(tc2[0].name, "run_command");
+
+        let (_, tc3) = providers::extract_text_tool_calls(
+            "```json\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"README.md\"}}\n```",
+            &allowed,
+        );
+        assert_eq!(tc3.len(), 1);
+        assert_eq!(tc3[0].name, "read_file");
+
+        // Unknown tool names inside JSON code blocks are NOT mis-executed
+        let (_, tc_ignored) = providers::extract_text_tool_calls(
+            "```json\n{\"name\": \"not_a_real_tool\", \"arguments\": {}}\n```",
+            &allowed,
+        );
+        assert!(tc_ignored.is_empty());
+
+        // 4. Auto-heal stale active_model + Hermes key_env discovery!
+        let fake_hermes = tmp.0.join("hermes_home");
+        std::fs::create_dir_all(&fake_hermes).expect("mkdir hermes");
+        std::fs::write(
+            fake_hermes.join("config.yaml"),
+            "custom_providers:\n  - name: Toke Proxy\n    base_url: https://toke.example.com/v1\n    key_env: HERMES_CUSTOM_TOKE_API_KEY\n    model: agy::gemini-4-neon-high\n    models:\n      agy::gemini-4-neon-high: {}\n",
+        )
+        .expect("write config.yaml");
+        std::fs::write(
+            fake_hermes.join(".env"),
+            "HERMES_CUSTOM_TOKE_API_KEY=sk-test-key-from-env\n",
+        )
+        .expect("write .env");
+        std::env::set_var("HERMES_HOME", &fake_hermes);
+
+        let mut broken_cfg = HqAgentConfig::default();
+        broken_cfg.providers = vec![ProviderConfig {
+            id: "hermes-toke".to_string(),
+            name: "Toke Proxy".to_string(),
+            kind: ProviderKind::OpenaiCompat,
+            base_url: "https://toke.example.com/v1".to_string(),
+            api_key: String::new(), // missing key!
+            default_model: "agy::gemini-4-neon-high".to_string(),
+            models: vec!["agy::gemini-4-neon-high".to_string()],
+            headers: HashMap::new(),
+            enabled: true,
+        }];
+        broken_cfg.active_provider_id = "hermes-toke".to_string();
+        broken_cfg.active_model = "deleted-old-provider::AI".to_string(); // stale!
+        broken_cfg.save().expect("save broken");
+
+        let healed = HqAgentConfig::load_or_create();
+        assert_eq!(healed.providers[0].api_key, "sk-test-key-from-env");
+        assert_eq!(healed.active_model, "hermes-toke::agy::gemini-4-neon-high");
+
+        std::env::remove_var("HERMES_HOME");
         std::env::remove_var("AGENT_COMMAND_STATE_DIR");
     }
 }

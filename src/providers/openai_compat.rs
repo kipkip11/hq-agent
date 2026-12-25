@@ -90,7 +90,26 @@ pub async fn stream_chat(
     let url = endpoint_url(&provider.base_url, "/chat/completions");
 
     let mut wire_messages = Vec::with_capacity(messages.len());
-    for m in messages {
+    // Merge consecutive leading `system` messages into ONE `system` message:
+    // many OpenAI-compatible proxies, Ollama/vLLM, Mistral, and Gemma reject or mis-handle
+    // multiple consecutive system messages.
+    let mut sys_parts: Vec<&str> = Vec::new();
+    let mut idx_msg = 0usize;
+    while idx_msg < messages.len() && messages[idx_msg].role == "system" {
+        let s = messages[idx_msg].content.trim();
+        if !s.is_empty() {
+            sys_parts.push(s);
+        }
+        idx_msg += 1;
+    }
+    if !sys_parts.is_empty() {
+        wire_messages.push(json!({
+            "role": "system",
+            "content": sys_parts.join("\n\n"),
+        }));
+    }
+
+    for m in &messages[idx_msg..] {
         match m.role.as_str() {
             "tool" => {
                 wire_messages.push(json!({
@@ -150,16 +169,23 @@ pub async fn stream_chat(
         }
     }
 
+    let is_reasoning = crate::providers::is_openai_reasoning_model(model);
     let mut payload = json!({
         "model": model,
         "messages": wire_messages,
         "stream": true,
     });
-    if let Some(t) = temperature {
-        payload["temperature"] = json!(t);
+    if !is_reasoning {
+        if let Some(t) = temperature {
+            payload["temperature"] = json!(t);
+        }
     }
     if let Some(mt) = max_tokens {
-        payload["max_tokens"] = json!(mt);
+        if is_reasoning {
+            payload["max_completion_tokens"] = json!(mt);
+        } else {
+            payload["max_tokens"] = json!(mt);
+        }
     }
     if !tools.is_empty() {
         let wire_tools: Vec<Value> = tools
@@ -179,21 +205,66 @@ pub async fn stream_chat(
         payload["tool_choice"] = json!("auto");
     }
 
-    let mut req = client.post(&url).json(&payload);
-    if !provider.api_key.trim().is_empty() {
-        req = req.bearer_auth(provider.api_key.trim());
-    }
-    for (k, v) in &provider.headers {
-        if !k.trim().is_empty() {
-            req = req.header(k.trim(), v.trim());
+    let send_once = |body: &Value| {
+        let mut req = client.post(&url).json(body);
+        if !provider.api_key.trim().is_empty() {
+            req = req.bearer_auth(provider.api_key.trim());
+        }
+        for (k, v) in &provider.headers {
+            if !k.trim().is_empty() {
+                req = req.header(k.trim(), v.trim());
+            }
+        }
+        req.send()
+    };
+
+    let mut resp = send_once(&payload)
+        .await
+        .map_err(|e| format!("Request to {url} failed: {e}"))?;
+    let mut status = resp.status();
+
+    // v5.6 Universal Wire Compatibility Retry on HTTP 400 (reasoning/proxy parameter quirks):
+    if status.as_u16() == 400 {
+        let body = resp.text().await.unwrap_or_default();
+        let low = body.to_lowercase();
+        let mut adapted = payload.clone();
+        let mut changed = false;
+        if low.contains("max_tokens") && !low.contains("max_completion_tokens") {
+            if let Some(v) = adapted.as_object_mut().and_then(|o| o.remove("max_tokens")) {
+                adapted["max_completion_tokens"] = v;
+                changed = true;
+            }
+        } else if low.contains("max_completion_tokens") {
+            if let Some(v) = adapted.as_object_mut().and_then(|o| o.remove("max_completion_tokens")) {
+                adapted["max_tokens"] = v;
+                changed = true;
+            }
+        }
+        if low.contains("temperature") {
+            if adapted.as_object_mut().and_then(|o| o.remove("temperature")).is_some() {
+                changed = true;
+            }
+        }
+        if low.contains("tool_choice") {
+            if adapted.as_object_mut().and_then(|o| o.remove("tool_choice")).is_some() {
+                changed = true;
+            }
+        }
+        if changed {
+            payload = adapted;
+            resp = send_once(&payload)
+                .await
+                .map_err(|e| format!("Retry request to {url} failed: {e}"))?;
+            status = resp.status();
+        } else {
+            return Err(format!(
+                "Provider '{}' returned HTTP 400: {}",
+                provider.name,
+                &body[..body.len().min(400)]
+            ));
         }
     }
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("Request to {url} failed: {e}"))?;
-    let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
         return Err(format!(
@@ -384,6 +455,60 @@ pub async fn stream_chat(
             name: pt.name.trim().to_string(),
             arguments: args,
         });
+    }
+
+    // v5.6 Stream=False Auto-Fallback when SSE stream drops both text & tool_calls (e.g. reasoning-only proxy bug)
+    if result.text.trim().is_empty() && result.tool_calls.is_empty() {
+        let mut non_stream_payload = payload.clone();
+        non_stream_payload["stream"] = json!(false);
+        if let Ok(ns_resp) = send_once(&non_stream_payload).await {
+            if ns_resp.status().is_success() {
+                if let Ok(ns_body) = ns_resp.text().await {
+                    if let Ok(val) = serde_json::from_str::<Value>(&ns_body) {
+                        if let Some(choice) = val.get("choices").and_then(|v| v.as_array()).and_then(|a| a.first()) {
+                            let msg = choice.get("message").unwrap_or(&Value::Null);
+                            if let Some(c) = msg.get("content").and_then(|v| v.as_str()) {
+                                if !c.trim().is_empty() {
+                                    result.text.push_str(c);
+                                    let _ = tx.send(LlmStreamEvent::TextDelta(c.to_string()));
+                                }
+                            }
+                            if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+                                for tc in tcs {
+                                    let id = tc
+                                        .get("id")
+                                        .and_then(|v| v.as_str())
+                                        .map(String::from)
+                                        .unwrap_or_else(|| format!("call_{}", Uuid::new_v4().simple()));
+                                    let func = tc.get("function").unwrap_or(&Value::Null);
+                                    let name = func.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                    let args_val = match func.get("arguments") {
+                                        Some(Value::String(s)) => serde_json::from_str(s).unwrap_or_else(|_| json!({})),
+                                        Some(other) => other.clone(),
+                                        None => json!({}),
+                                    };
+                                    if !name.is_empty() {
+                                        result.tool_calls.push(LlmToolCall { id, name, arguments: args_val });
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(u) = val.get("usage") {
+                            result.usage = parse_usage(u);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // v5.6 Universal Text-Embedded Tool Call Fallback for open-source / local / free LLMs
+    if result.tool_calls.is_empty() && !tools.is_empty() {
+        let (cleaned, extracted) = crate::providers::extract_text_tool_calls(&result.text, tools);
+        if !extracted.is_empty() {
+            result.text = cleaned;
+            result.tool_calls = extracted;
+        }
     }
 
     if result.finish_reason.is_empty() {

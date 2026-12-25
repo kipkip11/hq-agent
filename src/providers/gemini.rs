@@ -148,7 +148,7 @@ pub async fn stream_chat(
                 json!({
                     "name": t.name,
                     "description": t.description,
-                    "parameters": t.parameters,
+                    "parameters": crate::providers::sanitize_gemini_schema(&t.parameters),
                 })
             })
             .collect();
@@ -246,6 +246,14 @@ pub async fn stream_chat(
                     }
                 }
             }
+        }
+    }
+
+    if result.tool_calls.is_empty() && !tools.is_empty() {
+        let (cleaned, extracted) = crate::providers::extract_text_tool_calls(&result.text, tools);
+        if !extracted.is_empty() {
+            result.text = cleaned;
+            result.tool_calls = extracted;
         }
     }
 

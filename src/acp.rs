@@ -585,7 +585,7 @@ impl AcpServer {
             );
         }
 
-        let (provider, model_name) = cfg
+        let (mut provider, mut model_name) = cfg
             .resolve_provider_and_model(rec.model.as_deref())
             .ok_or_else(|| {
                 "HQ Agent chưa có Provider nào được cấu hình. Hãy mở Cài đặt HQ Agent để thêm Custom API / Provider.".to_string()
@@ -596,6 +596,23 @@ impl AcpServer {
                 "Provider '{}' chưa có Base URL. Hãy cập nhật trong Cài đặt HQ Agent.",
                 provider.name
             ));
+        }
+
+        // v5.6 Proactive Missing-Key Guard: if the selected cloud provider has an empty API key,
+        // automatically switch to the first configured fallback provider that HAS a real key
+        // instead of failing with HTTP 401!
+        let is_local_url =
+            provider.base_url.contains("127.0.0.1") || provider.base_url.contains("localhost");
+        if provider.api_key.trim().is_empty() && !is_local_url {
+            if let Some((fb_p, fb_m)) = cfg.resolve_fallback_providers(&provider.id).into_iter().next() {
+                provider = fb_p;
+                model_name = fb_m;
+            } else {
+                return Err(format!(
+                    "Provider '{}' ({}) chưa có API Key. Hãy mở Cài đặt HQ Agent để nhập API Key hoặc bấm Đồng bộ Provider.",
+                    provider.name, provider.base_url
+                ));
+            }
         }
 
         self.storage
@@ -616,6 +633,17 @@ impl AcpServer {
             session_id,
         );
         let mut dynamic_system = format!("{ws_ctx}\n{catalog_hint}");
+        // v5.6 Model-Tier Adaptive Execution Boost:
+        // Small/free/local LLMs perform dramatically better when given a crisp 3-line operational
+        // protocol reminding them to call real tools first rather than chatting passively.
+        if providers::is_compact_or_weak_model(&model_name) {
+            dynamic_system.push_str(
+                "\n[Chế độ Tối ưu Đa-Model (Action-First Boost)]\n\
+                - Bước 1: Gọi ngay tool (`list_dir`, `search_files`, `read_file`, `run_command`) để kiểm tra sự thật trước khi trả lời.\n\
+                - Bước 2: Dùng đúng tên tham số trong schema (số nguyên hoặc chuỗi đều được hỗ trợ); không lặp lại lệnh lỗi.\n\
+                - Bước 3: Chỉ kết luận dựa trên kết quả thật từ tool, trả lời ngắn gọn, chính xác.\n",
+            );
+        }
         if !auto_recall.trim().is_empty() {
             dynamic_system.push('\n');
             dynamic_system.push_str(&auto_recall);
@@ -1369,7 +1397,9 @@ fn extract_prompt_text(prompt: Option<&Value>) -> String {
 
 pub(crate) fn is_failover_eligible_error(err: &str) -> bool {
     let low = err.to_lowercase();
-    low.contains("429")
+    low.contains("401")
+        || low.contains("403")
+        || low.contains("429")
         || low.contains("500")
         || low.contains("502")
         || low.contains("503")
