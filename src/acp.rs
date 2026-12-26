@@ -1691,6 +1691,10 @@ pub(crate) fn is_failover_eligible_error(err: &str) -> bool {
         || low.contains("rate limit")
         || low.contains("connection")
         || low.contains("overloaded")
+        || low.contains("stream read error")
+        || low.contains("error decoding response body")
+        || low.contains("broken pipe")
+        || low.contains("unexpected eof")
 }
 
 pub(crate) fn is_verifiable_code_file(path: &str) -> bool {
@@ -1705,6 +1709,10 @@ pub(crate) fn is_verifiable_code_file(path: &str) -> bool {
 pub(crate) fn is_verification_tool_call(tool_name: &str, args: &Value) -> bool {
     match tool_name {
         "run_command" | "python_exec" => true,
+        "verify_project" => matches!(
+            args.get("action").and_then(|v| v.as_str()).unwrap_or(""),
+            "run"
+        ),
         "code_intel" => args
             .get("action")
             .and_then(|v| v.as_str())

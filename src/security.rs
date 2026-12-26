@@ -183,3 +183,43 @@ pub fn audit_content(label: &str, text: &str) -> AuditReport {
         findings,
     }
 }
+
+/// Redacts common API keys, bearer tokens, and router password/secret hashes before storing
+/// tool outputs in conversation history or returning them to an LLM.
+pub fn redact_secrets(text: &str) -> String {
+    let patterns: &[(&str, &str)] = &[
+        (r"sk-[A-Za-z0-9_\-]{20,}", "[REDACTED_API_KEY]"),
+        (r"gh[pousr]_[A-Za-z0-9]{20,}", "[REDACTED_GH_TOKEN]"),
+        (r"AIza[0-9A-Za-z\-_]{30,}", "[REDACTED_GOOGLE_KEY]"),
+        (r"(?i)(Bearer\s+)[A-Za-z0-9\-._~+/]+=*", "${1}[REDACTED_TOKEN]"),
+        (r"(?im)^(\s*(?:enable\s+)?secret\s+[0-9]\s+)\S+", "${1}[REDACTED_SECRET]"),
+        (r"(?im)^(\s*username\s+\S+\s+(?:privilege\s+\d+\s+)?(?:secret|password)\s+[0-9]\s+)\S+", "${1}[REDACTED_PASSWORD]"),
+        (r"(?i)(password\s*=\s*['\x22]?)[^\s'\x22,;]+", "${1}[REDACTED]"),
+    ];
+    let mut out = text.to_string();
+    for (pat, rep) in patterns {
+        if let Ok(re) = Regex::new(pat) {
+            out = re.replace_all(&out, *rep).to_string();
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_api_keys_and_cisco_secrets() {
+        let raw = "key=sk-abcdefghijklmnopqrstuvwx\nenable secret 5 $1$mERr$hx5rVt\nusername admin privilege 15 secret 9 $9$abcxyz123\nAuthorization: Bearer eyJhbGciOiJIUzI1NiJ9.abc";
+        let red = redact_secrets(raw);
+        assert!(!red.contains("sk-abcdefghijklmnopqrstuvwx"));
+        assert!(!red.contains("$1$mERr$hx5rVt"));
+        assert!(!red.contains("$9$abcxyz123"));
+        assert!(!red.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert!(red.contains("[REDACTED_API_KEY]"));
+        assert!(red.contains("[REDACTED_SECRET]"));
+        assert!(red.contains("[REDACTED_PASSWORD]"));
+        assert!(red.contains("[REDACTED_TOKEN]"));
+    }
+}

@@ -109,6 +109,19 @@ pub const TOOL_GROUPS: &[ToolGroupSpec] = &[
             "critique", "đánh bóng ui", "bố cục", "layout",
         ],
     },
+    ToolGroupSpec {
+        id: "verify_network",
+        summary: "Cross-platform build/test/device verifier (Flutter, iOS/Xcode, Android/Gradle/ADB, Next.js/Vite, Python, Rust, Go, .NET, CMake) + Hybrid Network/Router Automation (TCP probe, IPv4 CIDR, REST API, Netmiko SSH backup/diff/apply, Serial console)",
+        tools: &["verify_project", "network_ops"],
+        keywords: &[
+            "router", "switch", "cisco", "mikrotik", "routeros", "juniper", "huawei", "fortigate",
+            "aruba", "unifi", "openwrt", "vlan", "bgp", "ospf", "firewall", "tường lửa", "nat ",
+            "subnet", "cidr", "netmiko", "snmp", "serial", "console", "cấu hình mạng", "thiết bị mạng",
+            "ssh", "backup config", "running-config", "proxmox", "pfsense", "opnsense", "probe port",
+            "verify_project", "xcode", "xcodebuild", "simctl", "android", "adb", "gradle", "apk",
+            "dotnet", "cmake", "build app", "kiểm thử dự án", "chạy test", "verify build",
+        ],
+    },
 ];
 
 /// Zero-roundtrip bilingual intent detector: pre-activates only relevant tool groups for turn 1.

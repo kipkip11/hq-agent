@@ -186,8 +186,7 @@ pub fn extract_text_tool_calls(
     let mut calls: Vec<LlmToolCall> = Vec::new();
     let mut cleaned = text.to_string();
 
-    let parse_obj = |raw_json: &str, allowed: &std::collections::HashSet<&str>| -> Option<LlmToolCall> {
-        let v: Value = serde_json::from_str(raw_json.trim()).ok()?;
+    let parse_value_obj = |v: &Value, allowed: &std::collections::HashSet<&str>| -> Option<LlmToolCall> {
         let name = v
             .get("name")
             .or_else(|| v.get("tool"))
@@ -218,17 +217,54 @@ pub fn extract_text_tool_calls(
         })
     };
 
-    // Pattern 1: <tool_call> ... </tool_call>
-    if let Ok(re) = regex::Regex::new(r"(?s)<tool_call>\s*(.*?)\s*</tool_call>") {
+    let parse_obj = |raw_json: &str, allowed: &std::collections::HashSet<&str>| -> Option<LlmToolCall> {
+        let v: Value = serde_json::from_str(raw_json.trim()).ok()?;
+        parse_value_obj(&v, allowed)
+    };
+
+    let parse_obj_or_array = |raw_json: &str, allowed: &std::collections::HashSet<&str>| -> Vec<LlmToolCall> {
+        let Ok(v) = serde_json::from_str::<Value>(raw_json.trim()) else {
+            return Vec::new();
+        };
+        if let Some(arr) = v.as_array() {
+            arr.iter()
+                .filter_map(|item| parse_value_obj(item, allowed))
+                .collect()
+        } else {
+            parse_value_obj(&v, allowed).into_iter().collect()
+        }
+    };
+
+    // Pattern 0: <sg_tool_calls>[...]</sg_tool_calls> or <tool_calls>[...]</tool_calls>
+    // (emitted by Switch-Google / OpenAI-compat proxy wrappers for batched parallel tool calls)
+    if let Ok(re) = regex::Regex::new(r"(?s)<(?:sg_)?tool_calls>\s*(.*?)\s*</(?:sg_)?tool_calls>") {
         let mut to_remove = Vec::new();
         for cap in re.captures_iter(&cleaned) {
-            if let Some(tc) = parse_obj(&cap[1], &allowed) {
-                calls.push(tc);
+            let batch = parse_obj_or_array(&cap[1], &allowed);
+            if !batch.is_empty() {
+                calls.extend(batch);
                 to_remove.push(cap[0].to_string());
             }
         }
         for seg in to_remove {
             cleaned = cleaned.replace(&seg, "");
+        }
+    }
+
+    // Pattern 1: <tool_call> ... </tool_call>
+    if calls.is_empty() {
+        if let Ok(re) = regex::Regex::new(r"(?s)<tool_call>\s*(.*?)\s*</tool_call>") {
+            let mut to_remove = Vec::new();
+            for cap in re.captures_iter(&cleaned) {
+                let batch = parse_obj_or_array(&cap[1], &allowed);
+                if !batch.is_empty() {
+                    calls.extend(batch);
+                    to_remove.push(cap[0].to_string());
+                }
+            }
+            for seg in to_remove {
+                cleaned = cleaned.replace(&seg, "");
+            }
         }
     }
 

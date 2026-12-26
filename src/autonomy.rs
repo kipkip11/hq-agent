@@ -440,6 +440,52 @@ pub fn classify_tool_risk(tool_name: &str, args: &Value, cwd: &str) -> RiskAsses
                 }
             }
         }
+        "verify_project" => {
+            if matches!(action.as_str(), "" | "detect" | "devices" | "toolchains" | "mobile_screenshot") {
+                RiskAssessment {
+                    tier: RiskTier::Tier0,
+                    reason: "Read-only project/toolchain/device inspection or screenshot".to_string(),
+                    reversible: true,
+                }
+            } else {
+                RiskAssessment {
+                    tier: RiskTier::Tier1,
+                    reason: "Automated project build/lint/test verification run".to_string(),
+                    reversible: true,
+                }
+            }
+        }
+        "network_ops" => {
+            let allow_danger = args.get("allow_dangerous").and_then(|v| v.as_bool()).unwrap_or(false);
+            let method = args.get("method").and_then(|v| v.as_str()).unwrap_or("GET").to_uppercase();
+            if allow_danger {
+                RiskAssessment {
+                    tier: RiskTier::Tier3,
+                    reason: "Potentially destructive/lockout network device operation (allow_dangerous=true)".to_string(),
+                    reversible: false,
+                }
+            } else if matches!(action.as_str(), "" | "probe" | "subnet_calc" | "cidr" | "backup_list" | "serial_list" | "ssh_show")
+                || (action == "rest_api" && method == "GET")
+            {
+                RiskAssessment {
+                    tier: RiskTier::Tier0,
+                    reason: "Read-only network probe, calculation, or status query".to_string(),
+                    reversible: true,
+                }
+            } else if action == "ssh_backup" {
+                RiskAssessment {
+                    tier: RiskTier::Tier1,
+                    reason: "Read-only running-config backup saved locally".to_string(),
+                    reversible: true,
+                }
+            } else {
+                RiskAssessment {
+                    tier: RiskTier::Tier2,
+                    reason: "Mutating network device configuration (auto-backup & confirmation required)".to_string(),
+                    reversible: true,
+                }
+            }
+        }
         "write_file" | "edit_file" | "multi_edit" => {
             let raw_path = args
                 .get("path")

@@ -347,7 +347,71 @@ pub async fn stream_chat(
     let mut partial_tools: BTreeMap<usize, PartialToolCall> = BTreeMap::new();
 
     while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| format!("Stream read error: {e}"))?;
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                // If an upstream proxy drops/corrupts SSE chunks before returning tool calls,
+                // transparently retry once with stream=false so long multi-step turns survive.
+                if partial_tools.is_empty() && result.tool_calls.is_empty() {
+                    let mut fallback_payload = payload.clone();
+                    fallback_payload["stream"] = json!(false);
+                    if let Ok(fb_resp) = send_once(&fallback_payload).await {
+                        if fb_resp.status().is_success() {
+                            if let Ok(body) = fb_resp.text().await {
+                                if let Ok(val) = serde_json::from_str::<Value>(&body) {
+                                    let mut out = LlmTurnResult::default();
+                                    if let Some(choice) = val.get("choices").and_then(|v| v.as_array()).and_then(|a| a.first()) {
+                                        let msg = choice.get("message").unwrap_or(&Value::Null);
+                                        if let Some(r) = msg
+                                            .get("reasoning_content")
+                                            .or_else(|| msg.get("reasoning"))
+                                            .and_then(|v| v.as_str())
+                                        {
+                                            if !r.is_empty() {
+                                                out.thought.push_str(r);
+                                                let _ = tx.send(LlmStreamEvent::ThoughtDelta(r.to_string()));
+                                            }
+                                        }
+                                        if let Some(c) = msg.get("content").and_then(|v| v.as_str()) {
+                                            if !c.is_empty() {
+                                                out.text.push_str(c);
+                                                let _ = tx.send(LlmStreamEvent::TextDelta(c.to_string()));
+                                            }
+                                        }
+                                        if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+                                            for tc in tcs {
+                                                let id = tc
+                                                    .get("id")
+                                                    .and_then(|v| v.as_str())
+                                                    .map(String::from)
+                                                    .unwrap_or_else(|| format!("call_{}", Uuid::new_v4().simple()));
+                                                let func = tc.get("function").unwrap_or(&Value::Null);
+                                                let name = func.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                                let args_str = func.get("arguments").and_then(|v| v.as_str()).unwrap_or("{}");
+                                                let args = serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
+                                                if !name.is_empty() {
+                                                    out.tool_calls.push(LlmToolCall { id, name, arguments: args });
+                                                }
+                                            }
+                                        }
+                                        out.finish_reason = choice
+                                            .get("finish_reason")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("stop")
+                                            .to_string();
+                                    }
+                                    if let Some(u) = val.get("usage") {
+                                        out.usage = parse_usage(u);
+                                    }
+                                    return Ok(out);
+                                }
+                            }
+                        }
+                    }
+                }
+                return Err(format!("Stream read error: {e}"));
+            }
+        };
         let text = String::from_utf8_lossy(&chunk);
         line_buf.push_str(&text);
 

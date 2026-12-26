@@ -174,10 +174,16 @@ impl ProcessManager {
                 let q = p.logs.lock().await;
                 let start = q.len().saturating_sub(tail);
                 let lines: Vec<String> = q.iter().skip(start).cloned().collect();
+                let joined = lines.join("\n");
+                let awaiting_hint = if status == "running" && detect_awaiting_input(&joined) {
+                    "\n\n[AWAITING_INPUT] Process output looks like an interactive prompt (password / [y/N] / pager / confirmation). Use process_manage(action='send_input', id=..., input='...') or stop it."
+                } else {
+                    ""
+                };
                 Ok(format!(
-                    "Process {id} [{status}] (last {} lines):\n{}",
+                    "Process {id} [{status}] (last {} lines):\n{}{awaiting_hint}",
                     lines.len(),
-                    lines.join("\n")
+                    joined
                 ))
             }
             "send_input" => {
@@ -219,5 +225,42 @@ impl ProcessManager {
                 "Unsupported process_manage action '{action}'. Use: start, list, logs, send_input, stop."
             )),
         }
+    }
+}
+
+/// Detects common interactive prompts / pagers in background process output
+/// (inspired by Hermes `pty_query_responder` & `process_registry_awaiting`).
+pub fn detect_awaiting_input(output: &str) -> bool {
+    let tail_start = output.len().saturating_sub(400);
+    let tail = output[tail_start..].to_lowercase();
+    const PATTERNS: &[&str] = &[
+        "[y/n]",
+        "(y/n)",
+        "(yes/no",
+        "yes/no)",
+        "password:",
+        "passphrase",
+        "--more--",
+        "press enter",
+        "press any key",
+        "continue?",
+        "[sudo] password",
+        "enter your",
+        "are you sure",
+    ];
+    PATTERNS.iter().any(|p| tail.contains(p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_interactive_prompts_in_logs() {
+        assert!(detect_awaiting_input("Are you sure you want to continue connecting (yes/no/[fingerprint])?"));
+        assert!(detect_awaiting_input("[sudo] password for admin:"));
+        assert!(detect_awaiting_input("Proceed? [y/N] "));
+        assert!(detect_awaiting_input(" --More-- "));
+        assert!(!detect_awaiting_input("Compiled 42 files in 1.2s\nBuild succeeded."));
     }
 }

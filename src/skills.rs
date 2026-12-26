@@ -53,9 +53,9 @@ description: Quy trình viết báo cáo điều hành chuyên nghiệp đa đ�
 # Executive Report Studio Workflow\n\n\
 Khi người dùng yêu cầu viết báo cáo hoặc bài trình bày:\n\
 1. **Thu thập bằng chứng thực tế**: Không bịa số liệu; luôn trích xuất số liệu thật bằng `project_analyzer`, `document_reader`, `data_analyzer`, `web_search` / `web_fetch`.\n\
-2. **Chọn đúng engine & skill chuyên sâu**:\n\
-   - **Tạo nhanh chuẩn đẹp / có sẵn dữ liệu**: `report_generator(format='docx'|'xlsx'|'pptx'|'pdf'|'html', theme='corporate-executive'|'stripe-fintech'|'vietnamese-modern-saas', auto_preview=true)`.\n\
-   - **Tạo nâng cao hoặc SỬA file `.docx/.xlsx/.pptx` có sẵn**: dùng `office_studio` (atomic JSON `batch`, `query`, `validate`, `preview`). Nạp thêm `office_studio(action='load_skill', skill='word'|'excel'|'pptx'|'pitch-deck'|'financial-model'|'data-dashboard')` khi cần.\n\
+2. **Tạo nhanh — Gọi thẳng `report_generator` ngay sau khi có số liệu (KHÔNG đi đường vòng qua `office_studio(status)` hay viết script `python-pptx`/`openpyxl` thủ công)**:\n\
+   - **Tạo mới file `.docx`/`.xlsx`/`.pptx`/`.pdf`/`.html`**: gọi trực tiếp `report_generator(format='docx'|'xlsx'|'pptx'|'pdf'|'html', theme='corporate-executive'|'stripe-fintech'|'vietnamese-modern-saas', auto_preview=false)` trong cùng 1 lượt (hàm này đã tự chạy `officecli validate` + `view issues`!).\n\
+   - **Chỉ gọi `office_studio`** khi cần **SỬA file `.docx/.xlsx/.pptx` có sẵn**, dùng template/tracked changes, hoặc cần `preview` ảnh `[HQ_VISION_IMAGE]`.\n\
 3. **Cấu trúc chuẩn điều hành**:\n\
    - Tóm tắt điều hành (Executive Summary + 3–5 KPI nổi bật)\n\
    - Bối cảnh & Phương pháp phân tích\n\
@@ -119,6 +119,35 @@ Khi tạo mới hoặc chỉnh sửa bài thuyết trình PowerPoint (`.pptx`):\
 4. **Vòng lặp Tự kiểm tra Thị giác (PPTAgent Pattern — BẮT BUỘC)**:\n\
    - Gọi `office_studio(action='validate', path=...)` và `office_studio(action='preview', path=..., start=1, end=...)`.\n\
    - Quan sát kỹ ảnh `[HQ_VISION_IMAGE]` từng slide: kiểm tra chữ đè lên ảnh, tràn khung, vỡ dấu tiếng Việt, tương phản yếu, căn lề lệch. Nếu có lỗi → sửa bằng `office_studio(action='batch')` rồi preview lại trước khi bàn giao.\n",
+        ),
+        (
+            "hq-multiplatform-verify",
+            "---\n\
+name: hq-multiplatform-verify\n\
+description: Quy trình kiểm chứng không lỗi đa nền tảng & đa ngôn ngữ (lấy tinh hoa Hermes verify engine): Web, Flutter, iOS/Xcode, Android/Gradle/ADB, macOS, Windows/.NET, Ubuntu/CMake, Rust, Go, Python.\n\
+---\n\
+# HQ Multi-Platform Verification Workflow\n\n\
+TUYỆT ĐỐI KHÔNG tuyên bố \"đã xong\" khi chưa có bằng chứng `VERIFICATION_PASS`:\n\
+1. **Nhận diện dự án**: Gọi `verify_project(action='detect', path=...)` để lấy đúng lệnh `bootstrap`, `lint`, `build`, `test` theo lockfile/manifest thực tế (`pnpm`/`bun`/`yarn`/`npm`, `uv`/`poetry`, `flutter`, `cargo`, `go`, `gradle`/`gradlew`, `xcodebuild`/`swift`, `dotnet`, `cmake`, `docker compose`).\n\
+2. **Kiểm tra công cụ & thiết bị (khi làm Mobile/PC)**: `verify_project(action='devices')` để thấy SDK sẵn có, thiết bị Android `adb` và iOS Simulator đang mở.\n\
+3. **Chạy kiểm chứng thật**: `verify_project(action='run', path=..., phase='all')` (hoặc `lint` / `build` / `test`). Nếu `VERIFICATION_FAIL`, đọc kỹ dòng lỗi đầu tiên, sửa tận gốc rồi chạy lại đến khi xanh 100%.\n\
+4. **Kiểm định UI app thật (Mobile)**: Chụp màn hình bằng `verify_project(action='mobile_screenshot', platform='ios'|'android')` và soi trực tiếp ảnh `[HQ_VISION_IMAGE]`.\n\
+5. **Tiến trình dài hỏi input**: Nếu lệnh build/server kẹt lâu, dùng `process_manage(action='logs', id=...)` — nếu thấy `[AWAITING_INPUT]`, trả lời qua `send_input` hoặc báo rõ cho người dùng.\n",
+        ),
+        (
+            "hq-network-router-pro",
+            "---\n\
+name: hq-network-router-pro\n\
+description: Quy trình cấu hình & chẩn đoán Router, Switch, Firewall, AP an toàn tuyệt đối (Cisco IOS/XE/NX-OS, MikroTik RouterOS, Juniper, Huawei, FortiGate, Aruba, OpenWrt, UniFi, Proxmox) qua network_ops (Rust + Netmiko/PySerial).\n\
+---\n\
+# HQ Network & Router Automation Pro\n\n\
+Mọi thao tác trên thiết bị mạng PHẢI tuân thủ quy trình 6 bước chống mất kết nối:\n\
+1. **Kiểm tra kết nối & tính toán IP chuẩn**: Dùng `network_ops(action='probe', host=...)` và `network_ops(action='subnet_calc', cidr=...)` — KHÔNG tự nhẩm dải subnet/netmask.\n\
+2. **Bảo mật thông tin đăng nhập**: Luôn ưu tiên `password_env` / `secret_env` / `token_env` / `key_file`; KHÔNG in mật khẩu plaintext vào báo cáo hay chat.\n\
+3. **Đọc trạng thái & Backup trước khi sửa**: Chạy `ssh_show` kiểm tra hiện trạng (interface/route/VLAN/firewall) và `ssh_backup` lưu bản sao `running-config` vào `~/.agent-command/net_backups/`.\n\
+4. **Dry-run & Giải thích rủi ro**: Chạy `ssh_apply` với `dry_run=true` trước khi apply; kiểm tra nguy cơ cắt đứt phiên SSH management hiện tại.\n\
+5. **Apply có kiểm soát**: Chỉ đặt `confirm_apply=true` sau khi người dùng xác nhận rõ; đối chiếu ngay **Config Diff (Before → After)** trả về.\n\
+6. **Xác minh sau thay đổi**: Chạy lại `ssh_show` & `probe` xác nhận dịch vụ/route hoạt động đúng. Cấm lệnh nguy hiểm (`write erase`, `reset-configuration`, `reload`) trừ khi người dùng yêu cầu rõ (`allow_dangerous=true`).\n",
         ),
         (
             "deep-research-storm",

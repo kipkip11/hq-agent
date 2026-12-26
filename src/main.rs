@@ -13,6 +13,7 @@ mod docs;
 mod mcp;
 mod media;
 mod memory_engine;
+mod network_ops;
 mod office_cli;
 mod planner;
 mod plugins;
@@ -27,6 +28,7 @@ mod storage;
 mod subagent;
 mod token_opt;
 mod tools;
+mod verifier;
 
 use crate::acp::AcpServer;
 use crate::config::HqAgentConfig;
@@ -411,8 +413,8 @@ mod tests {
             .expect("repomap");
         assert!(rm.contains("RepoMap"));
 
-        // 4. Builtin tool count is 32 (11 Core Always-On + 21 On-Demand across 8 Toolsets incl. design_studio & office_studio)
-        assert_eq!(tools::builtin_tool_defs().len(), 32);
+        // 4. Builtin tool count is 34 (11 Core Always-On + 23 On-Demand across Toolsets incl. design_studio, office_studio, verify_project, network_ops)
+        assert_eq!(tools::builtin_tool_defs().len(), 34);
         assert!(skills::find_skill("hq-web-design-pro").is_some());
         assert!(skills::find_skill("hq-mobile-app-design").is_some());
         assert!(skills::find_skill("hq-graphic-brand-studio").is_some());
@@ -420,6 +422,8 @@ mod tests {
         assert!(skills::find_skill("hq-office-word-pro").is_some());
         assert!(skills::find_skill("hq-office-excel-pro").is_some());
         assert!(skills::find_skill("hq-office-pptx-pro").is_some());
+        assert!(skills::find_skill("hq-multiplatform-verify").is_some());
+        assert!(skills::find_skill("hq-network-router-pro").is_some());
 
         std::env::remove_var("AGENT_COMMAND_STATE_DIR");
     }
@@ -977,6 +981,15 @@ mod tests {
         );
         assert_eq!(tc2.len(), 1);
         assert_eq!(tc2[0].name, "run_command");
+
+        let (c3, tc3) = providers::extract_text_tool_calls(
+            "<sg_tool_calls>[{\"name\":\"data_analyzer\",\"arguments\":{\"action\":\"profile\",\"path\":\"a.csv\"}},{\"name\":\"report_generator\",\"arguments\":{\"format\":\"docx\",\"title\":\"BC\"}}]</sg_tool_calls>",
+            &allowed,
+        );
+        assert_eq!(tc3.len(), 2);
+        assert_eq!(tc3[0].name, "data_analyzer");
+        assert_eq!(tc3[1].name, "report_generator");
+        assert!(c3.is_empty());
 
         let (_, tc3) = providers::extract_text_tool_calls(
             "```json\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"README.md\"}}\n```",

@@ -10,6 +10,7 @@ use crate::desktop;
 use crate::docs;
 use crate::mcp::McpManager;
 use crate::media;
+use crate::network_ops;
 use crate::office_cli;
 use crate::planner;
 use crate::plugins;
@@ -22,6 +23,7 @@ use crate::skills;
 use crate::storage::Storage;
 use crate::subagent;
 use crate::token_opt;
+use crate::verifier;
 use base64::Engine;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -535,6 +537,56 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
             }),
         },
         LlmToolDef {
+            name: "verify_project".to_string(),
+            description: "Cross-Platform & Multi-Language Project Verifier (Hermes verify engine in pure Rust): detects and runs build/lint/test recipes for Flutter/Dart, Web (Next.js/Vite/SvelteKit/Astro/Nuxt/Node), Python (uv/poetry/Django/FastAPI/Flask/pytest), Rust (Cargo), Go, iOS/macOS (Swift/Xcode), Android (Gradle/ADB), Maven, .NET/C#, CMake/C++, Docker Compose. Also lists toolchains/devices ('devices') and captures real Android/iOS Simulator UI screenshots ('mobile_screenshot' -> [HQ_VISION_IMAGE]).".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["detect", "run", "devices", "mobile_screenshot"] },
+                    "path": { "type": "string", "description": "Project root directory (default current workspace)" },
+                    "phase": { "type": "string", "enum": ["all", "bootstrap", "build", "lint", "test"], "description": "Verification phase for run (default all)" },
+                    "command": { "type": "string", "description": "Optional explicit verification command override" },
+                    "timeout_secs": { "type": "integer", "description": "Timeout per command in seconds (default 180, max 600)" },
+                    "stop_on_fail": { "type": "boolean", "description": "Stop immediately on first failing step (default true)" },
+                    "platform": { "type": "string", "enum": ["ios", "android"], "description": "Target platform for mobile_screenshot" },
+                    "device": { "type": "string", "description": "Optional ADB serial or iOS Simulator UDID (default booted)" }
+                },
+                "required": ["action"]
+            }),
+        },
+        LlmToolDef {
+            name: "network_ops".to_string(),
+            description: "Hybrid Network & Router Automation Suite (pure Rust + on-demand Netmiko/PySerial): configure & diagnose routers, switches, firewalls, APs & servers (Cisco IOS/XE/NX-OS, MikroTik RouterOS, Juniper, Huawei VRP, FortiGate, Aruba, OpenWrt, UniFi, Proxmox, Linux). Actions: probe (TCP ports/latency), subnet_calc (exact IPv4 CIDR), rest_api (MikroTik v7/UniFi/OpenWrt/Proxmox HTTP API), backup_list, serial_list, serial_cmd, ssh_show (read-only CLI), ssh_backup (save running-config), ssh_apply (SAFETY-FIRST: requires confirm_apply=true, auto-backups before change, returns before/after diff, blocks erase/reload/reset unless allow_dangerous=true). Credentials should be passed via password_env/secret_env/token_env/key_file.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["probe", "subnet_calc", "rest_api", "backup_list", "serial_list", "serial_cmd", "ssh_show", "ssh_backup", "ssh_apply"] },
+                    "host": { "type": "string", "description": "IP address or hostname" },
+                    "ports": { "type": "array", "items": { "type": "integer" }, "description": "TCP ports for probe" },
+                    "timeout_ms": { "type": "integer", "description": "TCP probe timeout in ms (default 1500)" },
+                    "cidr": { "type": "string", "description": "IPv4 CIDR for subnet_calc (e.g. '192.168.10.0/24')" },
+                    "device_type": { "type": "string", "description": "Netmiko device_type: cisco_ios, cisco_xe, mikrotik_routeros, juniper_junos, huawei, fortinet, hp_procurve, linux, etc." },
+                    "port": { "type": "string", "description": "SSH port (integer as string/int, default 22) or Serial port path (e.g. '/dev/tty.usbserial-0001' / 'COM3')" },
+                    "baud": { "type": "integer", "description": "Serial baud rate (default 9600)" },
+                    "username": { "type": "string", "description": "SSH/API username" },
+                    "password_env": { "type": "string", "description": "Environment variable name holding SSH/API password (recommended)" },
+                    "secret_env": { "type": "string", "description": "Environment variable name holding enable secret" },
+                    "token_env": { "type": "string", "description": "Environment variable name holding Bearer API token" },
+                    "key_file": { "type": "string", "description": "Optional SSH private key path" },
+                    "commands": { "type": "array", "items": { "type": "string" }, "description": "CLI commands for ssh_show, ssh_apply, or serial_cmd" },
+                    "backup_command": { "type": "string", "description": "Optional vendor override for backup command" },
+                    "dry_run": { "type": "boolean", "description": "If true, backup and preview planned commands without modifying device" },
+                    "confirm_apply": { "type": "boolean", "description": "Must be true to actually push config in ssh_apply" },
+                    "allow_dangerous": { "type": "boolean", "description": "Explicit override for erase/reload/reset commands (default false)" },
+                    "url": { "type": "string", "description": "HTTP(S) URL for rest_api" },
+                    "method": { "type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"] },
+                    "body": { "type": "object", "description": "JSON request body for rest_api" },
+                    "insecure_tls": { "type": "boolean", "description": "Allow self-signed router HTTPS cert (default false)" }
+                },
+                "required": ["action"]
+            }),
+        },
+        LlmToolDef {
             name: "design_studio".to_string(),
             description: "HQ Design Studio Pro — End-to-end UI/UX, Mobile App & Graphic/Brand Design engine: (1) generate_design_system -> 9-section DESIGN.md + platform tokens (CSS/Tailwind/Flutter/SwiftUI/Compose/React Native/JSON) with WCAG 2.2 verification & live ui-ux-pro-max intel; (2) search_intel -> query ui-ux-pro-max across 194 palettes, 89 styles, 141 UX rules, 25 charts & 23 stacks (--domain / --stack); (3) render_preview -> render HTML/SVG/Mobile Mockup/Poster/Banner/Social Card/Brand Board via Chrome CDP at Retina 2x PNG (+ optional PDF) and return [HQ_VISION_IMAGE] for visual self-critique; (4) audit_accessibility -> exact WCAG 2.2 contrast ratio math + UI/Mobile/Anti-Slop static audit; (5) export_svg_asset -> clean SVG + multi-size PNG/App Icon/Favicon kits; (6) list_styles.".to_string(),
             parameters: json!({
@@ -594,7 +646,7 @@ pub fn tool_kind(tool_name: &str) -> &'static str {
     match tool_name {
         "read_file" | "list_dir" | "search_files" | "memory_read" | "session_search" => "read",
         "write_file" | "edit_file" | "memory_write" | "skill_manager" | "plugin_manager" | "design_studio" | "office_studio" => "edit",
-        "run_command" | "process_manage" | "desktop_control" | "browser_control" | "python_exec" | "schedule_task" | "delegate_task" => "execute",
+        "run_command" | "process_manage" | "desktop_control" | "browser_control" | "python_exec" | "schedule_task" | "delegate_task" | "verify_project" | "network_ops" => "execute",
         "web_fetch" | "web_search" | "media_generate" | "chat_bridge" => "fetch",
         _ => "other",
     }
@@ -733,6 +785,24 @@ pub fn tool_display_title(tool_name: &str, args: &Value) -> String {
             let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("list_styles");
             format!("Design Studio: {act}")
         }
+        "verify_project" => {
+            let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("detect");
+            let ph = args.get("phase").and_then(|v| v.as_str()).unwrap_or("");
+            if ph.is_empty() {
+                format!("Verify Project: {act}")
+            } else {
+                format!("Verify Project ({ph}): {act}")
+            }
+        }
+        "network_ops" => {
+            let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("probe");
+            let host = args.get("host").or_else(|| args.get("cidr")).and_then(|v| v.as_str()).unwrap_or("");
+            if host.is_empty() {
+                format!("Network Ops: {act}")
+            } else {
+                format!("Network {act}: {}", truncate_chars(host, 40))
+            }
+        }
         _ => tool_name.to_string(),
     }
 }
@@ -839,6 +909,8 @@ pub async fn execute_tool(
         "schedule_task" => scheduler::exec_schedule_task(args, cwd, storage),
         "delegate_task" => Box::pin(subagent::run_subagent_task(args, cwd, storage, http, mcp, procs, browser)).await,
         "design_studio" => design_studio::exec_design_studio(args, cwd, http, browser).await,
+        "verify_project" => verifier::exec_verify_project(args, cwd).await,
+        "network_ops" => network_ops::exec_network_ops(args, cwd, http).await,
         _ => Err(format!("Unknown tool: {name}")),
     }?;
     Ok(truncate_chars(&raw_out, MAX_TOOL_OUTPUT_CHARS))

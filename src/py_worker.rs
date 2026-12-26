@@ -62,6 +62,16 @@ pub async fn run_python_snippet(
     timeout_secs: u64,
     install_packages: &[String],
 ) -> Result<String, String> {
+    run_python_snippet_with_env(code, cwd, timeout_secs, install_packages, &[]).await
+}
+
+pub async fn run_python_snippet_with_env(
+    code: &str,
+    cwd: &str,
+    timeout_secs: u64,
+    install_packages: &[String],
+    extra_envs: &[(&str, String)],
+) -> Result<String, String> {
     let py = find_python_binary()
         .ok_or("No Python interpreter found (checked Gateway .venv and system PATH).")?;
     let extras_dir = state_dir().join("hq_py_extras");
@@ -80,15 +90,18 @@ pub async fn run_python_snippet(
         let pkg_list_json = serde_json::to_string(install_packages).unwrap_or_else(|_| "[]".to_string());
         let pkg_list_py_str = serde_json::to_string(&pkg_list_json).unwrap_or_else(|_| "\"[]\"".to_string());
         let check_code = format!(
-            "import importlib.util, json, sys\n\
-             ALIASES = {{'python-docx':'docx','python-pptx':'pptx','pillow':'PIL','pyyaml':'yaml','beautifulsoup4':'bs4','scikit-learn':'sklearn','opencv-python':'cv2'}}\n\
-             missing = []\n\
-             for raw in json.loads({pkg_list_py_str}):\n\
-                 base = raw.split('==')[0].split('>=')[0].split('[')[0].strip().lower()\n\
-                 mod = ALIASES.get(base, base.replace('-', '_'))\n\
-                 if importlib.util.find_spec(mod) is None and importlib.util.find_spec(base) is None:\n\
-                     missing.append(raw)\n\
-             print(json.dumps(missing))"
+            concat!(
+                "import importlib.util, json, sys\n",
+                "ALIASES = {{'python-docx':'docx','python-pptx':'pptx','pillow':'PIL','pyyaml':'yaml','beautifulsoup4':'bs4','scikit-learn':'sklearn','opencv-python':'cv2'}}\n",
+                "missing = []\n",
+                "for raw in json.loads({pkg_list_py_str}):\n",
+                "    base = raw.split('==')[0].split('>=')[0].split('[')[0].strip().lower()\n",
+                "    mod = ALIASES.get(base, base.replace('-', '_'))\n",
+                "    if importlib.util.find_spec(mod) is None and importlib.util.find_spec(base) is None:\n",
+                "        missing.append(raw)\n",
+                "print(json.dumps(missing))\n"
+            ),
+            pkg_list_py_str = pkg_list_py_str
         );
         let mut chk_cmd = Command::new(&py);
         chk_cmd
@@ -147,6 +160,10 @@ pub async fn run_python_snippet(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+
+    for (k, v) in extra_envs {
+        cmd.env(k, v);
+    }
 
     if extras_dir.is_dir() {
         let sep = if cfg!(windows) { ";" } else { ":" };
