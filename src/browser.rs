@@ -398,6 +398,7 @@ impl BrowserManager {
                     .and_then(|v| v.as_str())
                     .ok_or("Missing 'url' for browser_control(navigate).")?
                     .trim();
+                crate::security::validate_safe_url(url, false)?;
                 let wait_ms = args
                     .get("wait_ms")
                     .and_then(|v| v.as_u64())
@@ -558,8 +559,136 @@ impl BrowserManager {
                     path.display()
                 ))
             }
+            "upload_file" => {
+                let sel = resolve_element_selector(args)?;
+                let file_path = args
+                    .get("file_path")
+                    .or_else(|| args.get("path"))
+                    .and_then(|v| v.as_str())
+                    .ok_or("Missing 'file_path' for browser_control(upload_file).")?;
+                let abs_path = std::fs::canonicalize(file_path)
+                    .map_err(|e| format!("Upload file not accessible '{file_path}': {e}"))?;
+                let _ = self.cdp_call(&ws_url, "DOM.enable", json!({})).await?;
+                let doc = self.cdp_call(&ws_url, "DOM.getDocument", json!({})).await?;
+                let root_id = doc
+                    .pointer("/root/nodeId")
+                    .and_then(|v| v.as_i64())
+                    .ok_or("DOM.getDocument missing root nodeId")?;
+                let q = self
+                    .cdp_call(
+                        &ws_url,
+                        "DOM.querySelector",
+                        json!({ "nodeId": root_id, "selector": sel }),
+                    )
+                    .await?;
+                let node_id = q
+                    .get("nodeId")
+                    .and_then(|v| v.as_i64())
+                    .filter(|id| *id > 0)
+                    .ok_or_else(|| format!("File input element not found for selector '{sel}'"))?;
+                let _ = self
+                    .cdp_call(
+                        &ws_url,
+                        "DOM.setFileInputFiles",
+                        json!({ "nodeId": node_id, "files": [abs_path.display().to_string()] }),
+                    )
+                    .await?;
+                Ok(format!("Uploaded '{}' to element ({sel}).", abs_path.display()))
+            }
+            "handle_dialog" => {
+                let accept = args.get("accept").and_then(|v| v.as_bool()).unwrap_or(true);
+                let mut params = json!({ "accept": accept });
+                if let Some(pt) = args.get("prompt_text").and_then(|v| v.as_str()) {
+                    params["promptText"] = json!(pt);
+                }
+                let _ = self
+                    .cdp_call(&ws_url, "Page.handleJavaScriptDialog", params)
+                    .await?;
+                Ok(format!(
+                    "Handled JavaScript dialog (accept={accept})."
+                ))
+            }
+            "get_cookies" => {
+                let _ = self.cdp_call(&ws_url, "Network.enable", json!({})).await;
+                let res = self
+                    .cdp_call(&ws_url, "Network.getCookies", json!({}))
+                    .await?;
+                let mut summary = Vec::new();
+                if let Some(arr) = res.get("cookies").and_then(|v| v.as_array()) {
+                    for c in arr.iter().take(60) {
+                        let name = c.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        let domain = c.get("domain").and_then(|v| v.as_str()).unwrap_or("");
+                        let secure = c.get("secure").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let http_only = c.get("httpOnly").and_then(|v| v.as_bool()).unwrap_or(false);
+                        // Redact cookie values for safety while exposing session presence metadata
+                        summary.push(format!("- {name} @ {domain} (secure={secure}, httpOnly={http_only}, value=[REDACTED])"));
+                    }
+                    Ok(format!("Active cookies ({} total, showing up to 60):\n{}", arr.len(), summary.join("\n")))
+                } else {
+                    Ok("No cookies returned.".to_string())
+                }
+            }
+            "set_cookie" => {
+                let name = args
+                    .get("cookie_name")
+                    .or_else(|| args.get("name"))
+                    .and_then(|v| v.as_str())
+                    .ok_or("Missing 'cookie_name' for set_cookie.")?;
+                let value = args
+                    .get("cookie_value")
+                    .or_else(|| args.get("value"))
+                    .and_then(|v| v.as_str())
+                    .ok_or("Missing 'cookie_value' for set_cookie.")?;
+                let mut params = json!({
+                    "name": name,
+                    "value": value,
+                    "url": args.get("url").and_then(|v| v.as_str()).unwrap_or(&cur_url),
+                });
+                if let Some(dom) = args.get("domain").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                    params["domain"] = json!(dom);
+                }
+                let _ = self.cdp_call(&ws_url, "Network.enable", json!({})).await;
+                let res = self.cdp_call(&ws_url, "Network.setCookie", params).await?;
+                let ok = res.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
+                Ok(format!("set_cookie '{name}' -> success={ok}"))
+            }
+            "download_wait" => {
+                let dl_dir = state_dir().join("downloads");
+                let _ = fs::create_dir_all(&dl_dir);
+                let _ = self
+                    .cdp_call(
+                        &ws_url,
+                        "Browser.setDownloadBehavior",
+                        json!({
+                            "behavior": "allow",
+                            "downloadPath": dl_dir.display().to_string()
+                        }),
+                    )
+                    .await;
+                let wait_ms = args
+                    .get("wait_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(2000)
+                    .clamp(300, 30_000);
+                sleep(Duration::from_millis(wait_ms)).await;
+                let mut files = Vec::new();
+                if let Ok(rd) = fs::read_dir(&dl_dir) {
+                    for entry in rd.flatten() {
+                        if let Ok(meta) = entry.metadata() {
+                            if meta.is_file() {
+                                files.push(format!("- {} ({} bytes)", entry.path().display(), meta.len()));
+                            }
+                        }
+                    }
+                }
+                if files.is_empty() {
+                    Ok(format!("Download dir ready at {} (no files found yet).", dl_dir.display()))
+                } else {
+                    Ok(format!("Downloads in {}:\n{}", dl_dir.display(), files.join("\n")))
+                }
+            }
             _ => Err(format!(
-                "Unsupported browser_control action '{action}'. Use: open, navigate, snapshot_dom, click, type, extract_text, eval_js, screenshot, tabs, list_profiles, close."
+                "Unsupported browser_control action '{action}'. Use: open, navigate, snapshot_dom, click, type, extract_text, eval_js, screenshot, upload_file, handle_dialog, get_cookies, set_cookie, download_wait, tabs, list_profiles, close."
             )),
         }
     }

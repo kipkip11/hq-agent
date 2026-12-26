@@ -24,6 +24,7 @@ mod providers;
 mod py_kernel;
 mod py_worker;
 mod reports;
+mod review_engine;
 mod scheduler;
 mod security;
 mod skills;

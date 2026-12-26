@@ -157,13 +157,15 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
         },
         LlmToolDef {
             name: "run_command".to_string(),
-            description: "Run a shell command in the workspace and return stdout, stderr, and exit code.".to_string(),
+            description: "Run a shell command in the workspace (default local) or inside a Docker container / remote SSH host, returning stdout, stderr, and exit code.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "Shell command line to execute" },
-                    "cwd": { "type": "string", "description": "Optional working directory" },
-                    "timeout_secs": { "type": "integer", "description": "Timeout in seconds (default 60, max 300)" }
+                    "cwd": { "type": "string", "description": "Optional working directory (for local backend)" },
+                    "timeout_secs": { "type": "integer", "description": "Timeout in seconds (default 60, max 300)" },
+                    "backend": { "type": "string", "enum": ["local", "docker", "ssh"], "description": "Optional execution backend (default 'local')" },
+                    "target": { "type": "string", "description": "Container name/ID (for docker) or user@host (for ssh)" }
                 },
                 "required": ["command"]
             }),
@@ -270,11 +272,11 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
         },
         LlmToolDef {
             name: "skill_manager".to_string(),
-            description: "Self-learning Skill Studio across hq_skills, ~/.agents/skills, and ~/.hermes/skills (490+ skills): list, search, read, create, edit, delete, install_github, search_hub, audit, read_soul, write_soul.".to_string(),
+            description: "Self-learning Skill Studio across hq_skills, ~/.agents/skills, and ~/.hermes/skills (490+ skills): list, search, read, create, edit, delete, install_github, search_hub, audit, lint, read_soul, write_soul.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["list", "search", "read", "create", "edit", "delete", "install_github", "search_hub", "audit", "read_soul", "write_soul"] },
+                    "action": { "type": "string", "enum": ["list", "search", "read", "create", "edit", "delete", "install_github", "search_hub", "audit", "lint", "read_soul", "write_soul"] },
                     "name": { "type": "string", "description": "Skill slug/name" },
                     "query": { "type": "string", "description": "Search keyword (for search / search_hub)" },
                     "source": { "type": "string", "description": "Optional filter: hq, agents, hermes (for list)" },
@@ -288,16 +290,23 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
         },
         LlmToolDef {
             name: "browser_control".to_string(),
-            description: "Control real Chrome/Edge browser via native Rust CDP WebSocket with persistent named login profiles (zero Playwright bloat): open, navigate, snapshot_dom, click, type, extract_text, eval_js, screenshot (fed directly to Vision), tabs, list_profiles, close.".to_string(),
+            description: "Control real Chrome/Edge browser via native Rust CDP WebSocket with persistent named login profiles (zero Playwright bloat) and URL/SSRF safety guard: open, navigate, snapshot_dom, click, type, extract_text, eval_js, screenshot, upload_file, handle_dialog, get_cookies, set_cookie, download_wait, tabs, list_profiles, close.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["open", "navigate", "snapshot_dom", "click", "type", "extract_text", "eval_js", "screenshot", "tabs", "list_profiles", "close"] },
-                    "url": { "type": "string", "description": "Target URL (for open/navigate)" },
+                    "action": { "type": "string", "enum": ["open", "navigate", "snapshot_dom", "click", "type", "extract_text", "eval_js", "screenshot", "upload_file", "handle_dialog", "get_cookies", "set_cookie", "download_wait", "tabs", "list_profiles", "close"] },
+                    "url": { "type": "string", "description": "Target URL (for open/navigate/set_cookie)" },
                     "profile": { "type": "string", "description": "Optional persistent browser profile name (e.g. 'default', 'work') to preserve cookies & logins across sessions" },
-                    "index": { "type": "integer", "description": "Element index from snapshot_dom (for click/type)" },
-                    "selector": { "type": "string", "description": "CSS selector (for click/type/extract_text)" },
+                    "index": { "type": "integer", "description": "Element index from snapshot_dom (for click/type/upload_file)" },
+                    "selector": { "type": "string", "description": "CSS selector (for click/type/extract_text/upload_file)" },
                     "text": { "type": "string", "description": "Text to type into input (for type)" },
+                    "file_path": { "type": "string", "description": "Local file path to upload (for upload_file)" },
+                    "accept": { "type": "boolean", "description": "Accept (true) or dismiss (false) JS alert/confirm dialog" },
+                    "prompt_text": { "type": "string", "description": "Optional prompt response text (for handle_dialog)" },
+                    "cookie_name": { "type": "string", "description": "Cookie name (for set_cookie)" },
+                    "cookie_value": { "type": "string", "description": "Cookie value (for set_cookie)" },
+                    "domain": { "type": "string", "description": "Optional cookie domain (for set_cookie)" },
+                    "wait_ms": { "type": "integer", "description": "Optional wait time in ms (for navigate/download_wait)" },
                     "submit": { "type": "boolean", "description": "Submit form / press Enter after typing" },
                     "expression": { "type": "string", "description": "JavaScript expression to evaluate (for eval_js)" },
                     "headed": { "type": "boolean", "description": "Show visible browser window instead of headless (default false)" }
@@ -1203,20 +1212,54 @@ async fn exec_run_command(args: &Value, cwd: &str) -> Result<String, String> {
     let timeout_secs = arg_u64(args, &["timeout_secs", "timeout"])
         .map(|n| n.clamp(5, 300))
         .unwrap_or(60);
+    let backend = arg_str(args, &["backend"])
+        .unwrap_or("local")
+        .trim()
+        .to_lowercase();
+    let target = arg_str(args, &["target", "container", "host"])
+        .map(str::trim)
+        .unwrap_or("");
 
-    #[cfg(windows)]
-    let mut cmd = {
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let mut c = Command::new("cmd.exe");
-        c.args(["/d", "/c", command]);
-        c.creation_flags(CREATE_NO_WINDOW);
-        c
-    };
-    #[cfg(not(windows))]
-    let mut cmd = {
-        let mut c = Command::new("/bin/sh");
-        c.args(["-lc", command]);
-        c
+    let mut cmd = match backend.as_str() {
+        "docker" => {
+            if target.is_empty() {
+                return Err("Missing 'target' (Docker container name/ID) for backend='docker'.".to_string());
+            }
+            let mut c = Command::new("docker");
+            c.args(["exec", target, "sh", "-lc", command]);
+            c
+        }
+        "ssh" => {
+            if target.is_empty() {
+                return Err("Missing 'target' (user@host) for backend='ssh'.".to_string());
+            }
+            let mut c = Command::new("ssh");
+            c.args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=10",
+                target,
+                command,
+            ]);
+            c
+        }
+        _ => {
+            #[cfg(windows)]
+            {
+                const CREATE_NO_WINDOW: u32 = 0x08000000;
+                let mut c = Command::new("cmd.exe");
+                c.args(["/d", "/c", command]);
+                c.creation_flags(CREATE_NO_WINDOW);
+                c
+            }
+            #[cfg(not(windows))]
+            {
+                let mut c = Command::new("/bin/sh");
+                c.args(["-lc", command]);
+                c
+            }
+        }
     };
 
     cmd.current_dir(&eff_cwd)
@@ -1300,9 +1343,7 @@ async fn exec_web_fetch(args: &Value, cwd: &str, http: &reqwest::Client) -> Resu
         .and_then(|v| v.as_str())
         .ok_or("Missing 'url'")?
         .trim();
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err("Only http:// and https:// URLs are allowed".to_string());
-    }
+    crate::security::validate_safe_url(url, false)?;
     let max_chars = args
         .get("max_chars")
         .and_then(|v| v.as_u64())

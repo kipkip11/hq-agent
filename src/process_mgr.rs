@@ -174,7 +174,7 @@ impl ProcessManager {
                 let q = p.logs.lock().await;
                 let start = q.len().saturating_sub(tail);
                 let lines: Vec<String> = q.iter().skip(start).cloned().collect();
-                let joined = lines.join("\n");
+                let joined = crate::security::redact_secrets(&lines.join("\n"));
                 let awaiting_hint = if status == "running" && detect_awaiting_input(&joined) {
                     "\n\n[AWAITING_INPUT] Process output looks like an interactive prompt (password / [y/N] / pager / confirmation). Use process_manage(action='send_input', id=..., input='...') or stop it."
                 } else {
@@ -231,8 +231,9 @@ impl ProcessManager {
 /// Detects common interactive prompts / pagers in background process output
 /// (inspired by Hermes `pty_query_responder` & `process_registry_awaiting`).
 pub fn detect_awaiting_input(output: &str) -> bool {
-    let tail_start = output.len().saturating_sub(400);
-    let tail = output[tail_start..].to_lowercase();
+    let char_count = output.chars().count();
+    let skip = char_count.saturating_sub(400);
+    let tail: String = output.chars().skip(skip).collect::<String>().to_lowercase();
     const PATTERNS: &[&str] = &[
         "[y/n]",
         "(y/n)",
@@ -262,5 +263,8 @@ mod tests {
         assert!(detect_awaiting_input("Proceed? [y/N] "));
         assert!(detect_awaiting_input(" --More-- "));
         assert!(!detect_awaiting_input("Compiled 42 files in 1.2s\nBuild succeeded."));
+        // Ensure multi-byte Vietnamese strings longer than 400 bytes never panic
+        let vi = format!("{} Proceed? [y/N]", "Đang xử lý dữ liệu tiếng Việt có dấu. ".repeat(20));
+        assert!(detect_awaiting_input(&vi));
     }
 }

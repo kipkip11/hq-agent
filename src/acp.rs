@@ -8,6 +8,7 @@ use crate::memory_engine;
 use crate::plugins;
 use crate::process_mgr::ProcessManager;
 use crate::providers::{self, LlmMessage, LlmStreamEvent, LlmToolCall, LlmToolDef, LlmUsage};
+use crate::review_engine;
 use crate::security;
 use crate::storage::Storage;
 use crate::subagent;
@@ -780,6 +781,7 @@ impl AcpServer {
         let mut edited_code_files: Vec<String> = Vec::new();
         let mut ran_verification = false;
         let mut verification_nudged = false;
+        let mut repetition_nudged = false;
         let mut empty_retried = false;
         let mut autonomy_nudges: usize = 0;
         let mut plan_nudges: usize = 0;
@@ -1133,20 +1135,48 @@ impl AcpServer {
                     }
                 }
 
-                // v5.4 Cognitive Post-Edit Verification Guard (now Exit-Code aware!):
+                // P1 v6.3 Repetition Guard (catches degenerate line/block loops on small local LLMs):
+                if !repetition_nudged && _step + 1 < max_turns {
+                    if let Some(reason) = review_engine::detect_repetitive_output(&turn.text) {
+                        repetition_nudged = true;
+                        messages.push(LlmMessage {
+                            role: "user".to_string(),
+                            content: format!(
+                                "[Repetition Guard] Câu trả lời vừa rồi bị lặp ({reason}). Hãy dừng lặp và trình bày ngắn gọn, trực tiếp kết quả cuối cùng trong 5-10 dòng."
+                            ),
+                            images: Vec::new(),
+                            tool_calls: Vec::new(),
+                            tool_call_id: None,
+                            tool_name: None,
+                        });
+                        continue;
+                    }
+                }
+
+                // v5.4 Cognitive Post-Edit Verification Guard + P1 v6.3 Unbacked Pass-Claim Gate:
                 // If agent modified source code files but tried to finish without a passing
-                // verification run, nudge ONCE before allowing completion.
-                if !edited_code_files.is_empty()
-                    && !ran_verification
+                // verification run (or explicitly claimed tests passed with zero verification),
+                // nudge ONCE before allowing completion.
+                let unbacked_claim = review_engine::detect_unbacked_pass_claim(
+                    &turn.text,
+                    ran_verification,
+                    &edited_code_files,
+                );
+                if ((!edited_code_files.is_empty() && !ran_verification) || unbacked_claim)
                     && !verification_nudged
                     && _step + 1 < max_turns
                 {
                     verification_nudged = true;
                     let sample: Vec<String> = edited_code_files.iter().take(5).cloned().collect();
+                    let prefix = if unbacked_claim {
+                        "Bạn vừa khẳng định test/build đã pass nhưng CHƯA có lượt kiểm chứng PASS nào trong phiên này."
+                    } else {
+                        "Bạn vừa chỉnh sửa file mã nguồn nhưng chưa có lượt kiểm chứng PASS nào (`verify_project` hoặc `run_command` exit code 0)."
+                    };
                     messages.push(LlmMessage {
                         role: "user".to_string(),
                         content: format!(
-                            "[Cognitive Verification Guard] Bạn vừa chỉnh sửa file mã nguồn ({}) nhưng chưa có lượt kiểm chứng PASS nào (`code_intel(verify)` hoặc `run_command` exit code 0). Hãy chạy kiểm chứng nhanh để chắc chắn không có lỗi biên dịch/test rồi chốt kết quả cuối.",
+                            "[Cognitive Verification Guard] {prefix} Files: ({}). Hãy chạy kiểm chứng thực tế trước khi chốt kết quả cuối.",
                             sample.join(", ")
                         ),
                         images: Vec::new(),

@@ -992,6 +992,30 @@ pub async fn exec_skill_manager(args: &Value, http: &reqwest::Client) -> Result<
             }
             Ok(lines.join("\n"))
         }
+        "lint" => {
+            let name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("Missing 'name' for skill_manager(lint).")?;
+            let Some(skill) = find_skill(name) else {
+                return Err(format!("Skill '{name}' not found."));
+            };
+            let txt = fs::read_to_string(&skill.path).map_err(|e| e.to_string())?;
+            let rep = crate::review_engine::lint_skill_markdown(&skill.name, &txt);
+            Ok(format!(
+                "Skill Lint for '{}' [{}]: score={}/100, risk_level={}\n{}",
+                skill.name,
+                skill.source,
+                rep.score,
+                rep.risk_level,
+                if rep.issues.is_empty() {
+                    "No issues found.".to_string()
+                } else {
+                    rep.issues.join("\n")
+                }
+            ))
+        }
         "search_hub" => {
             let query = args
                 .get("query")
