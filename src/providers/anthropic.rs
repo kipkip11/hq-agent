@@ -176,10 +176,18 @@ pub async fn stream_chat(
         }
     }
 
+    let effort = crate::providers::current_reasoning_effort();
+    let thinking_budget = crate::providers::reasoning_budget_tokens(&effort);
+    let mut effective_max_tokens = max_tokens.unwrap_or(8192);
+    if let Some(b) = thinking_budget {
+        if effective_max_tokens <= b {
+            effective_max_tokens = b + 2048;
+        }
+    }
     let mut payload = json!({
         "model": model,
         "messages": wire_messages,
-        "max_tokens": max_tokens.unwrap_or(8192),
+        "max_tokens": effective_max_tokens,
         "stream": true,
     });
     if !system_parts.is_empty() {
@@ -204,7 +212,12 @@ pub async fn stream_chat(
             .collect();
         payload["system"] = Value::Array(sys_blocks);
     }
-    if let Some(t) = temperature {
+    if let Some(b) = thinking_budget {
+        payload["thinking"] = json!({
+            "type": "enabled",
+            "budget_tokens": b
+        });
+    } else if let Some(t) = temperature {
         payload["temperature"] = json!(t);
     }
     if !tools.is_empty() {

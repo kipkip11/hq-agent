@@ -2,6 +2,7 @@ use crate::autonomy::{self, LoopSignal, NudgeKind, PermissionAction, RiskAssessm
 use crate::bridge;
 use crate::browser::BrowserManager;
 use crate::config::HqAgentConfig;
+use crate::context_compact;
 use crate::mcp::McpManager;
 use crate::memory_engine;
 use crate::plugins;
@@ -617,9 +618,16 @@ impl AcpServer {
             }
         }
 
+        // Sync unified reasoning_effort setting for this prompt turn (zero disk I/O per LLM call)
+        providers::set_reasoning_effort(&cfg.reasoning_effort);
+
         self.storage
             .append_message(session_id, "user", user_prompt, None, None, None, None)?;
-        self.maybe_compact_session(session_id, cfg.compact_threshold_chars)?;
+        let eff_compact = context_compact::effective_compact_threshold(
+            cfg.compact_threshold_chars,
+            &model_name,
+        );
+        self.maybe_compact_session(session_id, eff_compact)?;
 
         let mut all_tools = self.assemble_tools(&cfg).await;
         let mut active_groups = token_opt::detect_intent_groups(user_prompt);
@@ -649,6 +657,62 @@ impl AcpServer {
                 - Bước 3: Sau khi sửa, chạy kiểm tra (`verify_project` hoặc `run_command`) và đọc kỹ cảnh báo `SYNTAX_ERROR` / `SMART ERROR CONTEXT` nếu có.\n\
                 - Bước 4: Không lặp lại lệnh lỗi giống hệt; chỉ kết luận dựa trên kết quả thật từ tool.\n",
             );
+            // P0 v6.2 Architect–Editor Auto-Split (opt-in when user configures `reasoning_model`):
+            // For non-trivial prompts on a weak/local model (e.g. Qwen 9B/14B), ask `reasoning_model`
+            // for a concise 1-shot execution blueprint before the local model edits files.
+            if !cfg.reasoning_model.trim().is_empty() && user_prompt.chars().count() >= 100 {
+                if let Some((arch_prov, arch_model)) =
+                    cfg.resolve_provider_and_model(Some(cfg.reasoning_model.trim()))
+                {
+                    if arch_model != model_name || arch_prov.id != provider.id {
+                        let (a_tx, mut a_rx) = mpsc::unbounded_channel::<LlmStreamEvent>();
+                        let drain = tokio::spawn(async move { while a_rx.recv().await.is_some() {} });
+                        let arch_msgs = vec![
+                            LlmMessage {
+                                role: "system".to_string(),
+                                content: "Bạn là Architect. Hãy viết kế hoạch thực thi cực ngắn (tối đa 6 gạch đầu dòng, nêu rõ các bước kiểm tra → sửa → test) để một coding agent nhỏ thực thi chính xác. Không hỏi lại.".to_string(),
+                                images: Vec::new(),
+                                tool_calls: Vec::new(),
+                                tool_call_id: None,
+                                tool_name: None,
+                            },
+                            LlmMessage {
+                                role: "user".to_string(),
+                                content: format!("Workspace: {cwd}\nYêu cầu:\n{user_prompt}"),
+                                images: Vec::new(),
+                                tool_calls: Vec::new(),
+                                tool_call_id: None,
+                                tool_name: None,
+                            },
+                        ];
+                        if let Ok(Ok(arch_turn)) = tokio::time::timeout(
+                            std::time::Duration::from_secs(30),
+                            providers::stream_chat(
+                                &self.http,
+                                &arch_prov,
+                                &arch_model,
+                                &arch_msgs,
+                                &[],
+                                Some(0.1),
+                                Some(512),
+                                a_tx,
+                            ),
+                        )
+                        .await
+                        {
+                            let plan = arch_turn.text.trim();
+                            if !plan.is_empty() {
+                                dynamic_system.push_str("\n[Architect Blueprint (từ ");
+                                dynamic_system.push_str(&arch_model);
+                                dynamic_system.push_str(")]\n");
+                                dynamic_system.push_str(&tools::truncate_chars(plan, 1200));
+                                dynamic_system.push('\n');
+                            }
+                        }
+                        let _ = drain.await;
+                    }
+                }
+            }
         }
         if !auto_recall.trim().is_empty() {
             dynamic_system.push('\n');
@@ -809,6 +873,88 @@ impl AcpServer {
                 }
             };
             let _ = forwarder.await;
+
+            // P0 v6.2 Mid-Turn Context Overflow Auto-Recovery:
+            // If an upstream provider or local 9B/14B model rejects with context_length_exceeded / HTTP 413,
+            // emergency-compact older turns, tighten observation masking (keep_full=1, stub=250), and retry up to 2 times.
+            if let Err(ref ov_err) = turn_res {
+                if context_compact::is_context_overflow_error(ov_err) {
+                    let mut compacted_live = messages.clone();
+                    for attempt in 0..2 {
+                        let keep_tail = if attempt == 0 { 6 } else { 3 };
+                        compacted_live =
+                            context_compact::emergency_compact_messages(&compacted_live, keep_tail);
+                        let (tight_masked, _, _) =
+                            token_opt::apply_observation_masking(&compacted_live, 1, 250);
+                        let retry_wire = memory_engine::sanitize_history_for_provider(
+                            &tight_masked,
+                            &active_provider.kind,
+                            prev_model_tag.as_deref(),
+                            &current_model_tag,
+                        );
+                        self.send_session_update(
+                            session_id,
+                            json!({
+                                "sessionUpdate": "agent_thought_chunk",
+                                "content": {
+                                    "type": "text",
+                                    "text": format!("[Auto-Compact Recovery #{}: ngữ cảnh vượt giới hạn, đã nén lịch sử cũ để tiếp tục...]\n", attempt + 1)
+                                }
+                            }),
+                        );
+                        let (ov_tx, mut ov_rx) = mpsc::unbounded_channel::<LlmStreamEvent>();
+                        let sid_ov = session_id.to_string();
+                        let out_ov = self.stdout_tx.clone();
+                        let ov_fwd = tokio::spawn(async move {
+                            while let Some(ev) = ov_rx.recv().await {
+                                let update = match ev {
+                                    LlmStreamEvent::TextDelta(t) => json!({
+                                        "sessionUpdate": "agent_message_chunk",
+                                        "content": { "type": "text", "text": t }
+                                    }),
+                                    LlmStreamEvent::ThoughtDelta(t) => json!({
+                                        "sessionUpdate": "agent_thought_chunk",
+                                        "content": { "type": "text", "text": t }
+                                    }),
+                                };
+                                if let Ok(line) = serde_json::to_string(&json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": { "sessionId": sid_ov, "update": update }
+                                })) {
+                                    let _ = out_ov.send(line);
+                                }
+                            }
+                        });
+                        let retry_res = providers::stream_chat(
+                            &self.http,
+                            &active_provider,
+                            &active_model,
+                            &retry_wire,
+                            &active_tools,
+                            cfg.temperature,
+                            cfg.max_tokens,
+                            ov_tx,
+                        )
+                        .await;
+                        let _ = ov_fwd.await;
+                        match retry_res {
+                            Ok(ok_turn) => {
+                                messages = compacted_live;
+                                turn_res = Ok(ok_turn);
+                                break;
+                            }
+                            Err(e) if !context_compact::is_context_overflow_error(&e) => {
+                                turn_res = Err(e);
+                                break;
+                            }
+                            Err(e) => {
+                                turn_res = Err(e);
+                            }
+                        }
+                    }
+                }
+            }
 
             // v5.4 Automatic Provider Failover on transient 429/5xx/quota/timeout errors
             if let Err(ref primary_err) = turn_res {
@@ -1560,28 +1706,12 @@ impl AcpServer {
         let older = &msgs[..split_at];
         let keep_from_id = msgs[split_at].id;
 
-        let mut summary = self
+        let existing = self
             .storage
             .get_session(session_id)?
             .map(|r| r.summary)
             .unwrap_or_default();
-        if !summary.is_empty() {
-            summary.push('\n');
-        }
-        for m in older {
-            if m.role == "user" || (m.role == "assistant" && !m.content.trim().is_empty()) {
-                let role_lbl = if m.role == "user" { "User" } else { "Assistant" };
-                summary.push_str(&format!(
-                    "- {role_lbl}: {}\n",
-                    tools::truncate_chars(m.content.trim(), 240)
-                ));
-            }
-        }
-        let bounded_summary = if summary.len() > 8000 {
-            summary[summary.len() - 8000..].to_string()
-        } else {
-            summary
-        };
+        let bounded_summary = context_compact::build_structured_summary(&existing, older);
         self.storage.set_session_summary(session_id, &bounded_summary)?;
         self.storage.delete_messages_before_id(session_id, keep_from_id)?;
         Ok(())

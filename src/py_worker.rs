@@ -210,6 +210,27 @@ pub async fn run_python_snippet_with_env(
 }
 
 pub async fn exec_python_tool(args: &Value, default_cwd: &str) -> Result<String, String> {
+    let action = args
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("run")
+        .trim()
+        .to_lowercase();
+    let session_id = args
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match action.as_str() {
+        "list_sessions" => return Ok(crate::py_kernel::global_kernel_manager().list_sessions().await),
+        "reset_session" => {
+            let sid = session_id.ok_or("Missing 'session_id' for action='reset_session'.")?;
+            return crate::py_kernel::global_kernel_manager().reset_session(sid).await;
+        }
+        _ => {}
+    }
+
     let code = args
         .get("code")
         .and_then(|v| v.as_str())
@@ -233,6 +254,16 @@ pub async fn exec_python_tool(args: &Value, default_cwd: &str) -> Result<String,
                 .collect()
         })
         .unwrap_or_default();
+
+    if let Some(sid) = session_id {
+        if !pkgs.is_empty() {
+            // Ensure requested packages exist before running stateful cell
+            let _ = run_python_snippet("pass", cwd, 60, &pkgs).await?;
+        }
+        return crate::py_kernel::global_kernel_manager()
+            .exec_stateful(sid, code, cwd, timeout_secs)
+            .await;
+    }
 
     run_python_snippet(code, cwd, timeout_secs, &pkgs).await
 }

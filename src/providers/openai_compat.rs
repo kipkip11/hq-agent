@@ -170,6 +170,8 @@ pub async fn stream_chat(
     }
 
     let is_reasoning = crate::providers::is_openai_reasoning_model(model);
+    let is_local = crate::providers::is_local_openai_endpoint(&provider.base_url);
+    let effort = crate::providers::current_reasoning_effort();
     let mut payload = json!({
         "model": model,
         "messages": wire_messages,
@@ -177,8 +179,13 @@ pub async fn stream_chat(
     });
     if !is_reasoning {
         if let Some(t) = temperature {
-            payload["temperature"] = json!(t);
+            // Local small models (e.g. Qwen 9B/14B in LM Studio/Ollama) are markedly more reliable
+            // at tool-call JSON formatting when temperature is capped low.
+            let eff_t = if is_local && !tools.is_empty() { t.min(0.15) } else { t };
+            payload["temperature"] = json!(eff_t);
         }
+    } else if !effort.is_empty() {
+        payload["reasoning_effort"] = json!(effort);
     }
     if let Some(mt) = max_tokens {
         if is_reasoning {
@@ -247,6 +254,11 @@ pub async fn stream_chat(
         }
         if low.contains("tool_choice") {
             if adapted.as_object_mut().and_then(|o| o.remove("tool_choice")).is_some() {
+                changed = true;
+            }
+        }
+        if low.contains("reasoning_effort") {
+            if adapted.as_object_mut().and_then(|o| o.remove("reasoning_effort")).is_some() {
                 changed = true;
             }
         }

@@ -1,6 +1,6 @@
 [package]
 name = "hq-agent"
-version = "6.1.1"
+version = "6.2.0"
 edition = "2021"
 description = "HQ Agent v6.1.0 Autonomous Multi-Platform SuperAgent — Hybrid Rust + On-Demand Python (OfficeCLI v1.0.166 Studio, Hermes-Ported Cross-Platform Verifier for Web/Flutter/iOS/Android/Windows/Linux/Rust/Go/Python/.NET/CMake, Hybrid Network & Router Automation with Netmiko/PySerial/REST + Auto-Backup/Diff/Safety Gates, Secret Redaction, Process Prompt Guard, <sg_tool_calls> Parser & Stream=False Fallback)"
 license = "MIT"

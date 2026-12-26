@@ -8,8 +8,10 @@ use crate::security;
 use crate::storage::Storage;
 use crate::token_opt;
 use crate::tools::{self, truncate_chars};
+use crate::worktree;
 use futures_util::future::join_all;
 use serde_json::Value;
+use std::path::Path;
 use tokio::sync::mpsc;
 
 fn role_system_prompt(role: &str, cwd: &str) -> String {
@@ -61,11 +63,34 @@ pub async fn run_subagent_task(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim();
-    let cwd = args
+    let raw_cwd = args
         .get("cwd")
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(default_cwd);
+    let isolate = args
+        .get("isolate")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let wt_handle = if isolate {
+        match worktree::create_isolated_worktree(Path::new(raw_cwd), &role) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                return Err(format!(
+                    "Failed creating isolated git worktree in '{raw_cwd}': {e}"
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    let eff_cwd_buf;
+    let cwd = if let Some(ref h) = wt_handle {
+        eff_cwd_buf = h.worktree_path.display().to_string();
+        eff_cwd_buf.as_str()
+    } else {
+        raw_cwd
+    };
     let max_steps = args
         .get("max_turns")
         .and_then(|v| v.as_u64())
@@ -164,8 +189,12 @@ pub async fn run_subagent_task(
         });
 
         if turn.tool_calls.is_empty() {
+            let wt_note = wt_handle
+                .as_ref()
+                .map(worktree::summarize_and_maybe_cleanup)
+                .unwrap_or_default();
             return Ok(format!(
-                "[Subagent Report | role={role} | model={model_name}]\n{}",
+                "[Subagent Report | role={role} | model={model_name}]\n{}{wt_note}",
                 truncate_chars(turn.text.trim(), 16_000)
             ));
         }
@@ -269,7 +298,11 @@ pub async fn run_subagent_task(
         }
     }
 
+    let wt_note = wt_handle
+        .as_ref()
+        .map(worktree::summarize_and_maybe_cleanup)
+        .unwrap_or_default();
     Ok(format!(
-        "[Subagent Report | role={role}] Reached max step limit ({max_steps}) without final text response."
+        "[Subagent Report | role={role}] Reached max step limit ({max_steps}) without final text response.{wt_note}"
     ))
 }

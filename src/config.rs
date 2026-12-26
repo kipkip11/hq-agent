@@ -147,6 +147,10 @@ pub struct HqAgentConfig {
     #[serde(default)]
     pub reasoning_model: String,
     #[serde(default)]
+    pub reasoning_effort: String, // "" | "low" | "medium" | "high"
+    #[serde(default = "default_compact_mode")]
+    pub compact_mode: String, // "structured" | "llm"
+    #[serde(default)]
     pub fallback_provider_ids: Vec<String>,
     #[serde(default = "default_system_prompt")]
     pub system_prompt: String,
@@ -194,6 +198,9 @@ fn default_max_tokens() -> Option<u32> {
 }
 fn default_compact_chars() -> usize {
     120_000
+}
+fn default_compact_mode() -> String {
+    "structured".to_string()
 }
 
 pub fn default_system_prompt() -> String {
@@ -612,6 +619,8 @@ impl Default for HqAgentConfig {
             active_provider_id: active_id,
             active_model,
             reasoning_model: String::new(),
+            reasoning_effort: String::new(),
+            compact_mode: default_compact_mode(),
             fallback_provider_ids: Vec::new(),
             system_prompt: default_system_prompt(),
             max_turns: default_max_turns(),

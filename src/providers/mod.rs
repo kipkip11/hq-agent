@@ -146,6 +146,51 @@ pub fn is_compact_or_weak_model(model: &str) -> bool {
         || low.contains("local-model")
 }
 
+/// Detect local OpenAI-compatible inference servers (LM Studio, Ollama, llama.cpp, vLLM).
+pub fn is_local_openai_endpoint(base_url: &str) -> bool {
+    let low = base_url.trim().to_lowercase();
+    low.contains("://127.0.0.1")
+        || low.contains("://localhost")
+        || low.contains("://0.0.0.0")
+        || low.contains(":11434")
+        || low.contains(":1234")
+}
+
+fn reasoning_effort_slot() -> &'static std::sync::RwLock<String> {
+    static SLOT: std::sync::OnceLock<std::sync::RwLock<String>> = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::RwLock::new(String::new()))
+}
+
+/// Set active unified reasoning effort (`"" | "low" | "medium" | "high"`) without breaking
+/// existing `stream_chat` call sites.
+pub fn set_reasoning_effort(val: &str) {
+    let norm = match val.trim().to_lowercase().as_str() {
+        "low" => "low",
+        "medium" | "med" => "medium",
+        "high" | "xhigh" => "high",
+        _ => "",
+    };
+    if let Ok(mut g) = reasoning_effort_slot().write() {
+        *g = norm.to_string();
+    }
+}
+
+pub fn current_reasoning_effort() -> String {
+    reasoning_effort_slot()
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+pub fn reasoning_budget_tokens(effort: &str) -> Option<u32> {
+    match effort {
+        "low" => Some(2048),
+        "medium" => Some(8192),
+        "high" => Some(16384),
+        _ => None,
+    }
+}
+
 /// Recursively sanitize JSON Schema for Google Gemini v1beta `functionDeclarations`,
 /// stripping keywords Gemini rejects (`additionalProperties`, `$schema`, `default`, `title`, `const`, `examples`).
 pub fn sanitize_gemini_schema(val: &Value) -> Value {
@@ -523,5 +568,20 @@ mod tests {
         assert_eq!(calls[0].name, "read_file");
         assert_eq!(calls[0].arguments["path"], "main.py");
         assert!(!cleaned.contains("<tool_call>"));
+    }
+
+    #[test]
+    fn reasoning_effort_and_local_endpoint_detection() {
+        assert!(is_local_openai_endpoint("http://127.0.0.1:1234/v1"));
+        assert!(is_local_openai_endpoint("http://localhost:11434/v1"));
+        assert!(!is_local_openai_endpoint("https://api.openai.com/v1"));
+
+        set_reasoning_effort("HIGH");
+        assert_eq!(current_reasoning_effort(), "high");
+        assert_eq!(reasoning_budget_tokens("high"), Some(16384));
+        assert_eq!(reasoning_budget_tokens("low"), Some(2048));
+        set_reasoning_effort("");
+        assert_eq!(current_reasoning_effort(), "");
+        assert_eq!(reasoning_budget_tokens(""), None);
     }
 }

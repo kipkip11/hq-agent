@@ -442,16 +442,17 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
         },
         LlmToolDef {
             name: "python_exec".to_string(),
-            description: "On-demand lightweight Python worker (reuses Gateway .venv with httpx, websockets, PIL, edge_tts, yaml; exits immediately -> 0 MB idle RAM). Ideal for data processing, CSV/JSON/Excel, charts, image editing, and Python scripts.".to_string(),
+            description: "On-demand lightweight Python worker (reuses Gateway .venv; exits immediately -> 0 MB idle RAM). Pass optional `session_id` to keep a stateful Python kernel alive across turns (variables, DataFrames, SSH/HTTP clients; auto-reaps after 10 min idle).".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "code": { "type": "string", "description": "Python 3 source code to run" },
+                    "action": { "type": "string", "enum": ["run", "list_sessions", "reset_session"], "description": "Default 'run'. Use list_sessions/reset_session to manage stateful kernels." },
+                    "code": { "type": "string", "description": "Python 3 source code to run (required for action='run')" },
+                    "session_id": { "type": "string", "description": "Optional persistent kernel session ID to preserve variables/imports across calls" },
                     "cwd": { "type": "string", "description": "Optional working directory" },
                     "timeout_secs": { "type": "integer", "description": "Timeout in seconds (default 60, max 300)" },
                     "install_packages": { "type": "array", "items": { "type": "string" }, "description": "Optional pip packages to install into isolated ~/.agent-command/hq_py_extras" }
-                },
-                "required": ["code"]
+                }
             }),
         },
         LlmToolDef {
@@ -526,7 +527,7 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
         },
         LlmToolDef {
             name: "delegate_task".to_string(),
-            description: "Delegate a focused subtask to a specialized internal lightweight Rust subagent (with role-based cognitive framing, token_opt tool filtering & parallel read execution) and receive its concise report.".to_string(),
+            description: "Delegate a focused subtask to a specialized internal lightweight Rust subagent (with role-based cognitive framing, token_opt tool filtering & parallel read execution) and receive its concise report. Set isolate=true to run inside a temporary git worktree so parallel edits never collide.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -535,7 +536,8 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
                     "context": { "type": "string", "description": "Optional background context" },
                     "cwd": { "type": "string", "description": "Optional working directory" },
                     "model": { "type": "string", "description": "Optional explicit provider::model override for this subagent" },
-                    "max_turns": { "type": "integer", "description": "Max tool steps for subagent (1..15, default 8)" }
+                    "max_turns": { "type": "integer", "description": "Max tool steps for subagent (1..15, default 8)" },
+                    "isolate": { "type": "boolean", "description": "Optional: create an isolated git worktree/branch for this subagent so parallel file edits never touch the main working tree" }
                 },
                 "required": ["task"]
             }),

@@ -129,12 +129,17 @@ pub async fn stream_chat(
         }
     }
 
+    let effort = crate::providers::current_reasoning_effort();
+    let mut gen_cfg = json!({
+        "temperature": temperature.unwrap_or(0.2),
+        "maxOutputTokens": max_tokens.unwrap_or(8192),
+    });
+    if let Some(b) = crate::providers::reasoning_budget_tokens(&effort) {
+        gen_cfg["thinkingConfig"] = json!({ "thinkingBudget": b });
+    }
     let mut payload = json!({
         "contents": contents,
-        "generationConfig": {
-            "temperature": temperature.unwrap_or(0.2),
-            "maxOutputTokens": max_tokens.unwrap_or(8192),
-        }
+        "generationConfig": gen_cfg,
     });
     if !system_parts.is_empty() {
         payload["systemInstruction"] = json!({
@@ -162,11 +167,28 @@ pub async fn stream_chat(
         }
     }
 
-    let resp = req
+    let mut resp = req
         .send()
         .await
         .map_err(|e| format!("Gemini request failed: {e}"))?;
-    let status = resp.status();
+    let mut status = resp.status();
+    if status.as_u16() == 400 && payload.pointer("/generationConfig/thinkingConfig").is_some() {
+        let _ = resp.text().await;
+        if let Some(gc) = payload.get_mut("generationConfig").and_then(|v| v.as_object_mut()) {
+            gc.remove("thinkingConfig");
+        }
+        let mut retry_req = client.post(&url).json(&payload);
+        for (k, v) in &provider.headers {
+            if !k.trim().is_empty() {
+                retry_req = retry_req.header(k.trim(), v.trim());
+            }
+        }
+        resp = retry_req
+            .send()
+            .await
+            .map_err(|e| format!("Gemini retry request failed: {e}"))?;
+        status = resp.status();
+    }
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
         return Err(format!(
