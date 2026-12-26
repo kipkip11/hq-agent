@@ -789,6 +789,7 @@ pub async fn exec_verify_project(args: &Value, cwd: &str) -> Result<String, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn detects_rust_nextjs_flutter_and_android_recipes() {
