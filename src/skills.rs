@@ -130,7 +130,7 @@ description: Quy trình kiểm chứng không lỗi đa nền tảng & đa ngôn
 TUYỆT ĐỐI KHÔNG tuyên bố \"đã xong\" khi chưa có bằng chứng `VERIFICATION_PASS`:\n\
 1. **Nhận diện dự án**: Gọi `verify_project(action='detect', path=...)` để lấy đúng lệnh `bootstrap`, `lint`, `build`, `test` theo lockfile/manifest thực tế (`pnpm`/`bun`/`yarn`/`npm`, `uv`/`poetry`, `flutter`, `cargo`, `go`, `gradle`/`gradlew`, `xcodebuild`/`swift`, `dotnet`, `cmake`, `docker compose`).\n\
 2. **Kiểm tra công cụ & thiết bị (khi làm Mobile/PC)**: `verify_project(action='devices')` để thấy SDK sẵn có, thiết bị Android `adb` và iOS Simulator đang mở.\n\
-3. **Chạy kiểm chứng thật**: `verify_project(action='run', path=..., phase='all')` (hoặc `lint` / `build` / `test`). Nếu `VERIFICATION_FAIL`, đọc kỹ dòng lỗi đầu tiên, sửa tận gốc rồi chạy lại đến khi xanh 100%.\n\
+3. **Chạy kiểm chứng thật (không lặp thừa)**: `verify_project(action='run', path=..., phase='all')` (hoặc `lint` / `build` / `test`). Nếu đã trả `VERIFICATION_PASS`, KHÔNG cần chạy lại lệnh build/test trùng lặp bằng `run_command`. Nếu `VERIFICATION_FAIL`, đọc kỹ dòng lỗi đầu tiên, sửa tận gốc rồi chạy lại đến khi xanh 100%.\n\
 4. **Kiểm định UI app thật (Mobile)**: Chụp màn hình bằng `verify_project(action='mobile_screenshot', platform='ios'|'android')` và soi trực tiếp ảnh `[HQ_VISION_IMAGE]`.\n\
 5. **Tiến trình dài hỏi input**: Nếu lệnh build/server kẹt lâu, dùng `process_manage(action='logs', id=...)` — nếu thấy `[AWAITING_INPUT]`, trả lời qua `send_input` hoặc báo rõ cho người dùng.\n",
         ),
@@ -145,7 +145,7 @@ Mọi thao tác trên thiết bị mạng PHẢI tuân thủ quy trình 6 bướ
 1. **Kiểm tra kết nối & tính toán IP chuẩn**: Dùng `network_ops(action='probe', host=...)` và `network_ops(action='subnet_calc', cidr=...)` — KHÔNG tự nhẩm dải subnet/netmask.\n\
 2. **Bảo mật thông tin đăng nhập**: Luôn ưu tiên `password_env` / `secret_env` / `token_env` / `key_file`; KHÔNG in mật khẩu plaintext vào báo cáo hay chat.\n\
 3. **Đọc trạng thái & Backup trước khi sửa**: Chạy `ssh_show` kiểm tra hiện trạng (interface/route/VLAN/firewall) và `ssh_backup` lưu bản sao `running-config` vào `~/.agent-command/net_backups/`.\n\
-4. **Dry-run & Giải thích rủi ro**: Chạy `ssh_apply` với `dry_run=true` trước khi apply; kiểm tra nguy cơ cắt đứt phiên SSH management hiện tại.\n\
+4. **Dry-run, Rollback đối xứng & DHCP an toàn**: Chạy `ssh_apply` với `dry_run=true` trước khi apply; kiểm tra nguy cơ cắt đứt phiên SSH management hiện tại. Trong kế hoạch rollback, **MỌI lệnh `set` bật tính năng (ví dụ MikroTik `vlan-filtering=yes`) PHẢI có lệnh đối xứng tắt lại (`vlan-filtering=no`)** đặt đúng thứ tự hoàn tác; khi tạo DHCP pool luôn chừa ít nhất 4–10 IP tĩnh đầu dải cho gateway/thiết bị hạ tầng.\n\
 5. **Apply có kiểm soát**: Chỉ đặt `confirm_apply=true` sau khi người dùng xác nhận rõ; đối chiếu ngay **Config Diff (Before → After)** trả về.\n\
 6. **Xác minh sau thay đổi**: Chạy lại `ssh_show` & `probe` xác nhận dịch vụ/route hoạt động đúng. Cấm lệnh nguy hiểm (`write erase`, `reset-configuration`, `reload`) trừ khi người dùng yêu cầu rõ (`allow_dangerous=true`).\n",
         ),

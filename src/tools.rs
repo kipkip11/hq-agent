@@ -1202,6 +1202,43 @@ async fn exec_run_command(args: &Value, cwd: &str) -> Result<String, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    // Enrich PATH safely: project-local .venv first (if present), Gateway .venv as fallback at end
+    // so tools like `pytest` / `ruff` work on turn 1 without shadowing system python unexpectedly.
+    {
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let venv_sub = if cfg!(windows) { "Scripts" } else { "bin" };
+        let existing_path = std::env::var("PATH").unwrap_or_default();
+        let mut parts: Vec<String> = Vec::new();
+        let local_venv = eff_cwd.join(".venv").join(venv_sub);
+        if local_venv.is_dir() {
+            parts.push(local_venv.display().to_string());
+        }
+        if !existing_path.is_empty() {
+            parts.push(existing_path);
+        }
+        if let Some(home) = dirs::home_dir() {
+            let st_venv = crate::config::state_dir()
+                .join("runtime")
+                .join("gateway")
+                .join(".venv")
+                .join(venv_sub);
+            let dev_venv = home
+                .join("Development")
+                .join("agent_command_ios")
+                .join("gateway")
+                .join(".venv")
+                .join(venv_sub);
+            for fb in [st_venv, dev_venv] {
+                if fb.is_dir() {
+                    parts.push(fb.display().to_string());
+                }
+            }
+        }
+        if !parts.is_empty() {
+            cmd.env("PATH", parts.join(sep));
+        }
+    }
+
     let output = timeout(Duration::from_secs(timeout_secs), cmd.output())
         .await
         .map_err(|_| format!("Command timed out after {timeout_secs}s"))?
