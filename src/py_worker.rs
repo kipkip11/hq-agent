@@ -68,33 +68,73 @@ pub async fn run_python_snippet(
 
     if !install_packages.is_empty() {
         let _ = fs::create_dir_all(&extras_dir);
-        let mut pip_cmd = Command::new(&py);
-        pip_cmd
-            .args([
-                "-m",
-                "pip",
-                "install",
-                "--quiet",
-                "--upgrade",
-                "--target",
-                &extras_dir.display().to_string(),
-            ])
-            .args(install_packages)
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let existing_pp = std::env::var("PYTHONPATH").unwrap_or_default();
+        let combined_pp = if existing_pp.is_empty() {
+            extras_dir.display().to_string()
+        } else {
+            format!("{}{sep}{existing_pp}", extras_dir.display())
+        };
+
+        // Check which packages are actually missing before hitting pip/PyPI (instant offline execution!)
+        let pkg_list_json = serde_json::to_string(install_packages).unwrap_or_else(|_| "[]".to_string());
+        let pkg_list_py_str = serde_json::to_string(&pkg_list_json).unwrap_or_else(|_| "\"[]\"".to_string());
+        let check_code = format!(
+            "import importlib.util, json, sys\n\
+             ALIASES = {{'python-docx':'docx','python-pptx':'pptx','pillow':'PIL','pyyaml':'yaml','beautifulsoup4':'bs4','scikit-learn':'sklearn','opencv-python':'cv2'}}\n\
+             missing = []\n\
+             for raw in json.loads({pkg_list_py_str}):\n\
+                 base = raw.split('==')[0].split('>=')[0].split('[')[0].strip().lower()\n\
+                 mod = ALIASES.get(base, base.replace('-', '_'))\n\
+                 if importlib.util.find_spec(mod) is None and importlib.util.find_spec(base) is None:\n\
+                     missing.append(raw)\n\
+             print(json.dumps(missing))"
+        );
+        let mut chk_cmd = Command::new(&py);
+        chk_cmd
+            .args(["-c", &check_code])
+            .env("PYTHONPATH", &combined_pp)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         #[cfg(windows)]
         {
             const CREATE_NO_WINDOW: u32 = 0x08000000;
-            pip_cmd.creation_flags(CREATE_NO_WINDOW);
+            chk_cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let pip_out = timeout(Duration::from_secs(120), pip_cmd.output())
-            .await
-            .map_err(|_| "pip install timed out")?
-            .map_err(|e| format!("pip install failed: {e}"))?;
-        if !pip_out.status.success() {
-            let err = String::from_utf8_lossy(&pip_out.stderr);
-            return Err(format!("pip install error: {}", truncate_chars(&err, 1200)));
+        let missing_pkgs: Vec<String> = match timeout(Duration::from_secs(15), chk_cmd.output()).await {
+            Ok(Ok(o)) if o.status.success() => serde_json::from_slice(&o.stdout).unwrap_or_else(|_| install_packages.to_vec()),
+            _ => install_packages.to_vec(),
+        };
+
+        if !missing_pkgs.is_empty() {
+            let mut pip_cmd = Command::new(&py);
+            pip_cmd
+                .args([
+                    "-m",
+                    "pip",
+                    "install",
+                    "--quiet",
+                    "--target",
+                    &extras_dir.display().to_string(),
+                ])
+                .args(&missing_pkgs)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(windows)]
+            {
+                const CREATE_NO_WINDOW: u32 = 0x08000000;
+                pip_cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let pip_out = timeout(Duration::from_secs(120), pip_cmd.output())
+                .await
+                .map_err(|_| "pip install timed out")?
+                .map_err(|e| format!("pip install failed: {e}"))?;
+            if !pip_out.status.success() {
+                let err = String::from_utf8_lossy(&pip_out.stderr);
+                return Err(format!("pip install error: {}", truncate_chars(&err, 1200)));
+            }
         }
     }
 

@@ -48,10 +48,11 @@ pub const TOOL_GROUPS: &[ToolGroupSpec] = &[
     },
     ToolGroupSpec {
         id: "reports",
-        summary: "Codebase/project deep analyzer (Repomix/RepoMap/Tokei/Git), universal document reader (PDF/DOCX/XLSX/PPTX/Audio), & executive report/chart generator (HTML/PDF/DOCX/XLSX/PPTX)",
-        tools: &["project_analyzer", "document_reader", "report_generator"],
+        summary: "Codebase/project deep analyzer (Repomix/RepoMap/Tokei/Git), universal document reader (PDF/DOCX/XLSX/PPTX/Audio), executive report/chart generator (HTML/PDF/DOCX/XLSX/PPTX), & OfficeCLI native DOM/batch/validate/visual QA studio",
+        tools: &["project_analyzer", "document_reader", "report_generator", "office_studio"],
         keywords: &[
-            "báo cáo", "report", ".pdf", " pdf", ".docx", "word ", ".xlsx", "excel", ".pptx", "slide", "powerpoint",
+            "báo cáo", "report", ".pdf", " pdf", ".docx", "word ", "word.", "tạo file word", ".xlsx", "excel", ".pptx", "slide", "powerpoint",
+            "thuyết trình", "làm slide", "bảng tính", "financial model", "pitch deck", "officecli", "tracked changes", "template word",
             "chart", "biểu đồ", "phân tích dự án", "repomap", "repomix", "kiểm toán", "audit dự án",
             "tài liệu", "audio", ".mp3", ".wav", "whisper", "transcribe", "gỡ băng", "git_insights", "pack_context",
             "graphify", "graph_map", "impact_trace", "blast radius", "đồ thị", "bán kính ảnh hưởng", "god node",

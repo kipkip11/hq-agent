@@ -88,6 +88,18 @@ pub struct LessonRecord {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecisionRecord {
+    pub id: i64,
+    pub session_id: String,
+    pub kind: String,
+    pub risk_tier: String,
+    pub tool_name: String,
+    pub summary: String,
+    pub reason: String,
+    pub created_at: String,
+}
+
 pub struct Storage {
     conn: Mutex<Connection>,
 }
@@ -174,7 +186,18 @@ impl Storage {
                 resolution TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS idx_lessons_cwd ON lessons(workspace_cwd, id DESC);",
+            CREATE INDEX IF NOT EXISTS idx_lessons_cwd ON lessons(workspace_cwd, id DESC);
+            CREATE TABLE IF NOT EXISTS autonomous_decisions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL DEFAULT '',
+                risk_tier TEXT NOT NULL DEFAULT '',
+                tool_name TEXT NOT NULL DEFAULT '',
+                summary TEXT NOT NULL DEFAULT '',
+                reason TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_decisions_session ON autonomous_decisions(session_id, id DESC);",
         )
         .map_err(|e| format!("init schema failed: {e}"))?;
         let _ = conn.execute_batch(
@@ -981,6 +1004,81 @@ impl Storage {
                     }
                 }
             }
+        }
+        Ok(out)
+    }
+
+    pub fn record_decision(
+        &self,
+        session_id: &str,
+        kind: &str,
+        risk_tier: &str,
+        tool_name: &str,
+        summary: &str,
+        reason: &str,
+    ) -> Result<(), String> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().map_err(|e| format!("db lock: {e}"))?;
+        conn.execute(
+            "INSERT INTO autonomous_decisions (session_id, kind, risk_tier, tool_name, summary, reason, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![session_id, kind, risk_tier, tool_name, summary, reason, now],
+        )
+        .map_err(|e| format!("insert decision failed: {e}"))?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn list_decisions(
+        &self,
+        session_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<DecisionRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| format!("db lock: {e}"))?;
+        let lim = limit.clamp(1, 200) as i64;
+        let mut out = Vec::new();
+        if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, session_id, kind, risk_tier, tool_name, summary, reason, created_at
+                     FROM autonomous_decisions WHERE session_id = ?1 ORDER BY id DESC LIMIT ?2",
+                )
+                .map_err(|e| e.to_string())?;
+            if let Ok(rows) = stmt.query_map(params![sid, lim], |r| {
+                Ok(DecisionRecord {
+                    id: r.get(0)?,
+                    session_id: r.get(1)?,
+                    kind: r.get(2)?,
+                    risk_tier: r.get(3)?,
+                    tool_name: r.get(4)?,
+                    summary: r.get(5)?,
+                    reason: r.get(6)?,
+                    created_at: r.get(7)?,
+                })
+            }) {
+                out = rows.flatten().collect();
+            };
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, session_id, kind, risk_tier, tool_name, summary, reason, created_at
+                     FROM autonomous_decisions ORDER BY id DESC LIMIT ?1",
+                )
+                .map_err(|e| e.to_string())?;
+            if let Ok(rows) = stmt.query_map(params![lim], |r| {
+                Ok(DecisionRecord {
+                    id: r.get(0)?,
+                    session_id: r.get(1)?,
+                    kind: r.get(2)?,
+                    risk_tier: r.get(3)?,
+                    tool_name: r.get(4)?,
+                    summary: r.get(5)?,
+                    reason: r.get(6)?,
+                    created_at: r.get(7)?,
+                })
+            }) {
+                out = rows.flatten().collect();
+            };
         }
         Ok(out)
     }

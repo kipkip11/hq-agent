@@ -1,5 +1,6 @@
 mod acp;
 mod analyzer;
+mod autonomy;
 mod bridge;
 mod browser;
 mod checkpoint;
@@ -12,6 +13,7 @@ mod docs;
 mod mcp;
 mod media;
 mod memory_engine;
+mod office_cli;
 mod planner;
 mod plugins;
 mod process_mgr;
@@ -409,12 +411,15 @@ mod tests {
             .expect("repomap");
         assert!(rm.contains("RepoMap"));
 
-        // 4. Builtin tool count is 31 (11 Core Always-On + 20 On-Demand across 8 Toolsets incl. design_studio)
-        assert_eq!(tools::builtin_tool_defs().len(), 31);
+        // 4. Builtin tool count is 32 (11 Core Always-On + 21 On-Demand across 8 Toolsets incl. design_studio & office_studio)
+        assert_eq!(tools::builtin_tool_defs().len(), 32);
         assert!(skills::find_skill("hq-web-design-pro").is_some());
         assert!(skills::find_skill("hq-mobile-app-design").is_some());
         assert!(skills::find_skill("hq-graphic-brand-studio").is_some());
         assert!(skills::find_skill("hq-design-critique-audit").is_some());
+        assert!(skills::find_skill("hq-office-word-pro").is_some());
+        assert!(skills::find_skill("hq-office-excel-pro").is_some());
+        assert!(skills::find_skill("hq-office-pptx-pro").is_some());
 
         std::env::remove_var("AGENT_COMMAND_STATE_DIR");
     }
@@ -800,7 +805,7 @@ mod tests {
         legacy.system_prompt = "Bạn là HQ Agent v5.0 — old prompt".to_string();
         legacy.save().expect("save legacy");
         let reloaded = HqAgentConfig::load_or_create();
-        assert!(reloaded.system_prompt.contains("HQ Agent v5.6"));
+        assert!(reloaded.system_prompt.contains("HQ Agent v6.0"));
 
         std::env::remove_var("AGENT_COMMAND_STATE_DIR");
     }
@@ -812,15 +817,22 @@ mod tests {
         std::fs::create_dir_all(tmp.0.join("hq_agent")).expect("mkdir hq");
         std::env::set_var("AGENT_COMMAND_STATE_DIR", &tmp.0);
 
-        // 1. Legacy pre-v5.0 525-char prompt auto-upgrades to v5.5 + persists + seeds SOUL.md
+        // 1. Legacy v5.6 prompt auto-upgrades to v6.0 + preserves custom user prompt
         let mut old_cfg = HqAgentConfig::default();
-        old_cfg.system_prompt = "Bạn là HQ Agent — trợ lý AI kỹ thuật tự trị chạy bằng Rust thuần.".to_string();
+        old_cfg.system_prompt = "Bạn là HQ Agent v5.6 — Universal Multi-LLM Action-First".to_string();
         old_cfg.save().expect("save old");
         let upgraded = HqAgentConfig::load_or_create();
-        assert!(upgraded.system_prompt.contains("HQ Agent v5.6"));
-        assert!(upgraded.system_prompt.contains("HÀNH ĐỘNG TRƯỚC"));
+        assert!(upgraded.system_prompt.contains("HQ Agent v6.0"));
+        assert!(upgraded.system_prompt.contains("TỰ CHỦ THEO LOGIC"));
+        assert_eq!(upgraded.autonomy.mode, autonomy::AutonomyMode::Autonomous);
         skills::ensure_default_soul_md();
         assert!(skills::read_soul_md().contains("Action-First") || skills::read_soul_md().contains("công cụ thật"));
+
+        let mut custom_cfg = HqAgentConfig::default();
+        custom_cfg.system_prompt = "Custom user prompt kept untouched".to_string();
+        custom_cfg.save().expect("save custom");
+        let kept = HqAgentConfig::load_or_create();
+        assert_eq!(kept.system_prompt, "Custom user prompt kept untouched");
 
         // 2. Tool Schema Explosion Guard: 52 plugin__* + 5 mcp__* stays <= 22 tools!
         let mut all_tools = tools::builtin_tool_defs();

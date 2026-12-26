@@ -1,3 +1,4 @@
+use crate::autonomy::{self, LoopSignal, NudgeKind, PermissionAction, RiskAssessment, RiskTier};
 use crate::bridge;
 use crate::browser::BrowserManager;
 use crate::config::HqAgentConfig;
@@ -6,6 +7,7 @@ use crate::memory_engine;
 use crate::plugins;
 use crate::process_mgr::ProcessManager;
 use crate::providers::{self, LlmMessage, LlmStreamEvent, LlmToolCall, LlmToolDef, LlmUsage};
+use crate::security;
 use crate::storage::Storage;
 use crate::subagent;
 use crate::token_opt;
@@ -633,6 +635,9 @@ impl AcpServer {
             session_id,
         );
         let mut dynamic_system = format!("{ws_ctx}\n{catalog_hint}");
+        // v6.0 Autonomous Policy runtime header (~45 tokens)
+        dynamic_system.push('\n');
+        dynamic_system.push_str(&autonomy::build_autonomy_prompt_block(&cfg.autonomy));
         // v5.6 Model-Tier Adaptive Execution Boost:
         // Small/free/local LLMs perform dramatically better when given a crisp 3-line operational
         // protocol reminding them to call real tools first rather than chatting passively.
@@ -706,13 +711,16 @@ impl AcpServer {
         let mut turn_actions: Vec<String> = Vec::new();
         let mut turn_files: Vec<String> = Vec::new();
         let mut last_assistant_reply = String::new();
-        // v5.4 Cognitive Self-Verification & v5.5 Action-First Execution Guard State
+        // v5.4 Cognitive Self-Verification, v5.5 Action-First & v6.0 Autonomy Engine State
         let mut edited_code_files: Vec<String> = Vec::new();
         let mut ran_verification = false;
         let mut verification_nudged = false;
-        let mut action_nudged = false;
         let mut empty_retried = false;
-        let mut failed_call_counts: HashMap<String, usize> = HashMap::new();
+        let mut autonomy_nudges: usize = 0;
+        let mut plan_nudges: usize = 0;
+        let mut hit_tier3_block = false;
+        let mut turn_touched_plan_ids: HashSet<String> = HashSet::new();
+        let mut loop_detector = autonomy::LoopDetector::new(&cfg.autonomy);
         let mut last_failed_tool: Option<(String, String)> = None;
         let mut active_provider = provider.clone();
         let mut active_model = model_name.clone();
@@ -922,29 +930,59 @@ impl AcpServer {
                     continue;
                 }
 
-                // v5.5 Action-First Execution Guard:
-                // If user asked for a real local inspection/action (files, projects, localhost ports,
-                // builds, deployments, updates) and the model called 0 tools while deflecting/refusing,
-                // force ONE immediate corrective nudge so it investigates/executes with real tools!
-                if !action_nudged
+                // v6.0 Logic-Driven Autonomy & Action-First Guard:
+                // Catches both (a) 0 tools called + passive refusal AND (b) mid-run unnecessary
+                // "should I proceed / A or B?" questions (skipped when Tier 3 blocked or secret needed).
+                if autonomy_nudges < cfg.autonomy.max_autonomy_nudges.clamp(0, 4)
                     && _step + 1 < max_turns
-                    && needs_action_first_nudge(user_prompt, &turn.text, turn_actions.len())
                 {
-                    action_nudged = true;
-                    messages.push(LlmMessage {
-                        role: "user".to_string(),
-                        content: "[Action-First Execution Guard] Bạn chưa gọi bất kỳ công cụ nào nhưng lại đang trả lời thụ động/thoái thác hoặc yêu cầu người dùng tự chạy lệnh. Bạn CÓ ĐỦ công cụ thật (`list_dir`, `search_files`, `read_file`, `run_command`). Hãy lập tức dùng công cụ để kiểm tra thực tế trên Workspace/hệ thống và thực hiện đúng yêu cầu của người dùng thay vì giải thích lý thuyết.".to_string(),
-                        images: Vec::new(),
-                        tool_calls: Vec::new(),
-                        tool_call_id: None,
-                        tool_name: None,
-                    });
-                    continue;
+                    if let Some(kind) = autonomy::needs_autonomy_nudge(
+                        user_prompt,
+                        &turn.text,
+                        turn_actions.len(),
+                        &cfg.autonomy,
+                        hit_tier3_block,
+                    ) {
+                        autonomy_nudges += 1;
+                        let nudge_msg = match kind {
+                            NudgeKind::ActionFirst => {
+                                "[Action-First Execution Guard] Bạn chưa gọi bất kỳ công cụ nào nhưng lại đang trả lời thụ động/thoái thác hoặc yêu cầu người dùng tự chạy lệnh. Bạn CÓ ĐỦ công cụ thật (`list_dir`, `search_files`, `read_file`, `run_command`). Hãy lập tức dùng công cụ để kiểm tra thực tế trên Workspace/hệ thống và thực hiện đúng yêu cầu của người dùng thay vì giải thích lý thuyết.".to_string()
+                            }
+                            NudgeKind::AskUserDeflection => {
+                                let _ = self.storage.record_decision(
+                                    session_id,
+                                    "ask_user_suppressed",
+                                    "tier1_workspace",
+                                    "agent_loop",
+                                    "Suppressed unnecessary confirmation/choice question",
+                                    &tools::truncate_chars(&turn.text, 180),
+                                );
+                                self.send_session_update(
+                                    session_id,
+                                    json!({
+                                        "sessionUpdate": "autonomy_decision",
+                                        "kind": "ask_user_suppressed",
+                                        "summary": "Tự động suy luận logic thay vì hỏi lại người dùng",
+                                    }),
+                                );
+                                "[Autonomy Logic Guard] Chế độ AUTONOMOUS đang bật — KHÔNG dừng lại hỏi người dùng các lựa chọn hoặc xác nhận có thể tự suy luận hợp lý. Hãy tự áp dụng Ambiguity Resolution Heuristic: (1) tuân theo convention/tests sẵn có của repo, (2) chọn phương án tối giản, an toàn và đảo ngược được, (3) THỰC THI NGAY bằng tool và ghi ngắn gọn giả định đã chọn trong báo cáo cuối.".to_string()
+                            }
+                        };
+                        messages.push(LlmMessage {
+                            role: "user".to_string(),
+                            content: nudge_msg,
+                            images: Vec::new(),
+                            tool_calls: Vec::new(),
+                            tool_call_id: None,
+                            tool_name: None,
+                        });
+                        continue;
+                    }
                 }
 
-                // v5.4 Cognitive Post-Edit Verification Guard:
-                // If agent modified source code files but tried to finish without running any
-                // verification (test/build/lint/verify), gently nudge ONCE before allowing completion.
+                // v5.4 Cognitive Post-Edit Verification Guard (now Exit-Code aware!):
+                // If agent modified source code files but tried to finish without a passing
+                // verification run, nudge ONCE before allowing completion.
                 if !edited_code_files.is_empty()
                     && !ran_verification
                     && !verification_nudged
@@ -955,7 +993,7 @@ impl AcpServer {
                     messages.push(LlmMessage {
                         role: "user".to_string(),
                         content: format!(
-                            "[Cognitive Verification Guard] Bạn vừa chỉnh sửa file mã nguồn ({}) nhưng chưa chạy bất kỳ kiểm chứng nào (`code_intel(verify)` hoặc `run_command` chạy test/build/lint). Hãy chạy kiểm chứng nhanh để chắc chắn không có lỗi biên dịch/test rồi chốt kết quả cuối.",
+                            "[Cognitive Verification Guard] Bạn vừa chỉnh sửa file mã nguồn ({}) nhưng chưa có lượt kiểm chứng PASS nào (`code_intel(verify)` hoặc `run_command` exit code 0). Hãy chạy kiểm chứng nhanh để chắc chắn không có lỗi biên dịch/test rồi chốt kết quả cuối.",
                             sample.join(", ")
                         ),
                         images: Vec::new(),
@@ -964,6 +1002,55 @@ impl AcpServer {
                         tool_name: None,
                     });
                     continue;
+                }
+
+                // v6.0 Plan-Completion Guard (Ralph/PEV pattern):
+                // If this turn created or updated a task_planner plan that still has pending/in_progress steps,
+                // keep executing until the plan finishes (bounded by max_plan_nudges).
+                if !turn_touched_plan_ids.is_empty()
+                    && !hit_tier3_block
+                    && plan_nudges < cfg.autonomy.max_plan_nudges.clamp(0, 6)
+                    && _step + 1 < max_turns
+                {
+                    let mut remaining_desc = Vec::new();
+                    for pid in &turn_touched_plan_ids {
+                        if let Ok(Some(plan)) = self.storage.get_plan(pid) {
+                            if plan.status == "active" {
+                                let open_steps: Vec<String> = plan
+                                    .steps
+                                    .iter()
+                                    .filter(|s| s.status == "pending" || s.status == "in_progress")
+                                    .take(4)
+                                    .map(|s| format!("#{}: {}", s.index, s.title))
+                                    .collect();
+                                if !open_steps.is_empty() {
+                                    remaining_desc.push(format!(
+                                        "Plan `{}` ({}) còn bước: {}",
+                                        plan.id,
+                                        plan.title,
+                                        open_steps.join("; ")
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    if !remaining_desc.is_empty() {
+                        plan_nudges += 1;
+                        messages.push(LlmMessage {
+                            role: "user".to_string(),
+                            content: format!(
+                                "[Plan-Completion Guard {}/{}] Kế hoạch bạn đang thực hiện vẫn còn bước chưa hoàn tất: {}. Hãy tiếp tục thực thi các bước còn lại và cập nhật trạng thái bằng `task_planner` trước khi kết thúc.",
+                                plan_nudges,
+                                cfg.autonomy.max_plan_nudges,
+                                remaining_desc.join(" | ")
+                            ),
+                            images: Vec::new(),
+                            tool_calls: Vec::new(),
+                            tool_call_id: None,
+                            tool_name: None,
+                        });
+                        continue;
+                    }
                 }
 
                 memory_engine::record_turn_episode(
@@ -1048,10 +1135,18 @@ impl AcpServer {
                         }
                         Err(e) => ("failed", format!("Tool error: {e}")),
                     };
+                    let p_failed = status_str != "completed"
+                        || autonomy::is_tool_output_failure(&tc.name, &tool_output);
+                    let _ = loop_detector.record(&tc.name, &tc.arguments, p_failed);
+                    if !p_failed && tc.name == "task_planner" {
+                        if let Some(pid) = extract_plan_id_from_output(&tool_output) {
+                            turn_touched_plan_ids.insert(pid);
+                        }
+                    }
                     turn_actions.push(memory_engine::format_tool_action(
                         &tc.name,
                         &tc.arguments,
-                        status_str == "completed",
+                        !p_failed,
                     ));
                     turn_files.extend(memory_engine::extract_files_from_tool_call(
                         &tc.name,
@@ -1107,14 +1202,93 @@ impl AcpServer {
                         }),
                     );
 
-                    let allowed = if tools::tool_needs_permission(&tc.name) {
-                        self.request_permission(session_id, &tc.id, &title, &tc.arguments)
-                            .await
-                    } else {
-                        true
+                    // v6.0 Risk-Tiered Autonomy Gate (Tier 0-3 + Python AST scan + Decision Ledger)
+                    let mut assessment = autonomy::classify_tool_risk(&tc.name, &tc.arguments, &cwd);
+                    if tc.name == "python_exec" && assessment.tier != RiskTier::Tier3 {
+                        let code = tc
+                            .arguments
+                            .get("code")
+                            .or_else(|| tc.arguments.get("script"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if !code.trim().is_empty() {
+                            let ast = security::audit_python_ast("python_exec", code).await;
+                            if ast.risk_level == "high" {
+                                assessment = RiskAssessment {
+                                    tier: RiskTier::Tier3,
+                                    reason: ast
+                                        .findings
+                                        .first()
+                                        .cloned()
+                                        .unwrap_or_else(|| "High-risk Python AST".to_string()),
+                                    reversible: false,
+                                };
+                            }
+                        }
+                    }
+                    let perm_action = autonomy::decide_permission(&cfg.autonomy, &assessment);
+                    let mut blocked_reason: Option<String> = None;
+                    let allowed = match perm_action {
+                        PermissionAction::Allow => true,
+                        PermissionAction::AllowLogged => {
+                            let _ = self.storage.record_decision(
+                                session_id,
+                                "auto_allow_tier2",
+                                assessment.tier.label(),
+                                &tc.name,
+                                &title,
+                                &assessment.reason,
+                            );
+                            self.send_session_update(
+                                session_id,
+                                json!({
+                                    "sessionUpdate": "autonomy_decision",
+                                    "kind": "auto_allow_tier2",
+                                    "tier": assessment.tier.label(),
+                                    "tool": tc.name,
+                                    "summary": title,
+                                }),
+                            );
+                            true
+                        }
+                        PermissionAction::AskUser => {
+                            self.request_permission(session_id, &tc.id, &title, &tc.arguments)
+                                .await
+                        }
+                        PermissionAction::HardBlock => {
+                            hit_tier3_block = true;
+                            blocked_reason = Some(assessment.reason.clone());
+                            let _ = self.storage.record_decision(
+                                session_id,
+                                "tier3_hard_block",
+                                assessment.tier.label(),
+                                &tc.name,
+                                &title,
+                                &assessment.reason,
+                            );
+                            self.send_session_update(
+                                session_id,
+                                json!({
+                                    "sessionUpdate": "autonomy_decision",
+                                    "kind": "tier3_hard_block",
+                                    "tier": assessment.tier.label(),
+                                    "tool": tc.name,
+                                    "summary": title,
+                                    "reason": assessment.reason,
+                                }),
+                            );
+                            false
+                        }
                     };
 
-                    let (status_str, mut tool_output) = if !allowed {
+                    let (status_str, mut tool_output) = if let Some(reason) = blocked_reason {
+                        (
+                            "failed",
+                            format!(
+                                "Permission denied (Tier 3 Hard-Block): {reason}. Action refused for safety — choose a safe reversible alternative or explain this blocker clearly."
+                            ),
+                        )
+                    } else if !allowed {
                         (
                             "failed",
                             "Permission denied by user for this tool call.".to_string(),
@@ -1153,15 +1327,17 @@ impl AcpServer {
                         }
                     };
 
-                    // v5.4 Cognitive Telemetry: Track edited code files, verification runs,
-                    // Doom-Loop Breaker & Auto-Lesson capture (0 extra LLM tokens!)
+                    // v6.0 Exit-Code-Aware Cognitive Telemetry, 3-State Circuit Breaker & Auto-Escalation
+                    let tool_failed = status_str != "completed"
+                        || autonomy::is_tool_output_failure(&tc.name, &tool_output);
                     let action_desc = memory_engine::format_tool_action(
                         &tc.name,
                         &tc.arguments,
-                        status_str == "completed",
+                        !tool_failed,
                     );
                     let touched_now = memory_engine::extract_files_from_tool_call(&tc.name, &tc.arguments);
-                    if status_str == "completed" {
+                    let mut should_trip_breaker = false;
+                    if !tool_failed {
                         if matches!(tc.name.as_str(), "write_file" | "edit_file" | "multi_edit") {
                             for f in &touched_now {
                                 if is_verifiable_code_file(f) && !edited_code_files.contains(f) {
@@ -1169,9 +1345,15 @@ impl AcpServer {
                                 }
                             }
                         }
+                        if tc.name == "task_planner" {
+                            if let Some(pid) = extract_plan_id_from_output(&tool_output) {
+                                turn_touched_plan_ids.insert(pid);
+                            }
+                        }
                         if is_verification_tool_call(&tc.name, &tc.arguments) {
                             ran_verification = true;
                         }
+                        let _ = loop_detector.record(&tc.name, &tc.arguments, false);
                         if let Some((ftool, ferr)) = last_failed_tool.take() {
                             memory_engine::record_recovery_lesson(
                                 &self.storage,
@@ -1182,14 +1364,65 @@ impl AcpServer {
                             );
                         }
                     } else {
-                        let sig = format!("{}:{}", tc.name, tc.arguments);
-                        let cnt = failed_call_counts.entry(sig).or_insert(0);
-                        *cnt += 1;
                         last_failed_tool = Some((tc.name.clone(), tools::truncate_chars(&tool_output, 180)));
-                        if *cnt >= 2 {
-                            tool_output.push_str(
-                                "\n\n[Cognitive Reflexion — Doom-Loop Breaker] Lệnh công cụ này đã thất bại lặp lại với cùng tham số. DỪNG gọi lại giống hệt nhau: hãy đọc kỹ thông báo lỗi ở trên, kiểm tra lại đường dẫn/cú pháp/caller hoặc đổi sang cách tiếp cận khác."
-                            );
+                        match loop_detector.record(&tc.name, &tc.arguments, true) {
+                            LoopSignal::None => {}
+                            LoopSignal::ReflexionWarning(_cnt, msg) => {
+                                tool_output.push_str("\n\n");
+                                tool_output.push_str(&msg);
+                            }
+                            LoopSignal::Escalate(msg) => {
+                                loop_detector.mark_escalated();
+                                let mut escalated_note = format!("\n\n[{msg}]");
+                                if !cfg.reasoning_model.trim().is_empty() {
+                                    if let Some((rp, rm)) = cfg.resolve_provider_and_model(Some(cfg.reasoning_model.trim())) {
+                                        if format!("{}::{}", rp.id, rm) != format!("{}::{}", active_provider.id, active_model) {
+                                            active_provider = rp;
+                                            active_model = rm.clone();
+                                            escalated_note.push_str(&format!(" Đã tự động leo thang sang reasoning model `{rm}` để tìm nguyên nhân gốc rễ."));
+                                        }
+                                    }
+                                }
+                                let _ = self.storage.record_decision(
+                                    session_id,
+                                    "reasoning_escalation",
+                                    assessment.tier.label(),
+                                    &tc.name,
+                                    &title,
+                                    &msg,
+                                );
+                                self.send_session_update(
+                                    session_id,
+                                    json!({
+                                        "sessionUpdate": "autonomy_decision",
+                                        "kind": "reasoning_escalation",
+                                        "summary": msg,
+                                        "model": active_model,
+                                    }),
+                                );
+                                tool_output.push_str(&escalated_note);
+                            }
+                            LoopSignal::CircuitOpen(msg) => {
+                                should_trip_breaker = true;
+                                let _ = self.storage.record_decision(
+                                    session_id,
+                                    "circuit_breaker_open",
+                                    assessment.tier.label(),
+                                    &tc.name,
+                                    &title,
+                                    &msg,
+                                );
+                                self.send_session_update(
+                                    session_id,
+                                    json!({
+                                        "sessionUpdate": "autonomy_decision",
+                                        "kind": "circuit_breaker_open",
+                                        "summary": msg,
+                                    }),
+                                );
+                                tool_output.push_str("\n\n");
+                                tool_output.push_str(&msg);
+                            }
                         }
                     }
 
@@ -1202,7 +1435,7 @@ impl AcpServer {
                             "sessionUpdate": "tool_call_update",
                             "toolCallId": tc.id,
                             "title": title,
-                            "status": status_str,
+                            "status": if tool_failed { "failed" } else { status_str },
                             "kind": kind,
                             "rawInput": tc.arguments,
                         }),
@@ -1226,6 +1459,43 @@ impl AcpServer {
                         tool_call_id: Some(tc.id.clone()),
                         tool_name: Some(tc.name.clone()),
                     });
+
+                    if should_trip_breaker {
+                        let summary_msg = format!(
+                            "Circuit Breaker đã ngắt an toàn sau nhiều lần thử `{}` thất bại lặp lại.\n- Hành động đã chạy: {} bước\n- File đã chạm: {}\n- Bạn có thể kiểm tra `checkpoint_manager(action='list')` để khôi phục nếu cần hoặc điều chỉnh hướng dẫn cụ thể.",
+                            tc.name,
+                            turn_actions.len(),
+                            if turn_files.is_empty() { "không có".to_string() } else { turn_files.join(", ") }
+                        );
+                        self.send_session_update(
+                            session_id,
+                            json!({
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": summary_msg }
+                            }),
+                        );
+                        let _ = self.storage.append_message(
+                            session_id,
+                            "assistant",
+                            &summary_msg,
+                            None,
+                            None,
+                            None,
+                            None,
+                        );
+                        memory_engine::record_turn_episode(
+                            &self.storage,
+                            session_id,
+                            &cwd,
+                            &active_provider.id,
+                            &active_model,
+                            user_prompt,
+                            &turn_actions,
+                            &turn_files,
+                            &summary_msg,
+                        );
+                        return Ok(("circuit_breaker".to_string(), total_usage));
+                    }
                 }
             }
 
@@ -1393,6 +1663,17 @@ fn extract_prompt_text(prompt: Option<&Value>) -> String {
         return out;
     }
     String::new()
+}
+
+fn extract_plan_id_from_output(output: &str) -> Option<String> {
+    // Matches: Plan `plan_ab12cd34` [active]: ...
+    let rest = output.trim_start().strip_prefix("Plan `")?;
+    let id = rest.split('`').next()?.trim();
+    if id.starts_with("plan_") && !id.is_empty() {
+        Some(id.to_string())
+    } else {
+        None
+    }
 }
 
 pub(crate) fn is_failover_eligible_error(err: &str) -> bool {

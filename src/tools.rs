@@ -10,6 +10,7 @@ use crate::desktop;
 use crate::docs;
 use crate::mcp::McpManager;
 use crate::media;
+use crate::office_cli;
 use crate::planner;
 use crate::plugins;
 use crate::process_mgr::ProcessManager;
@@ -347,7 +348,7 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
         },
         LlmToolDef {
             name: "report_generator".to_string(),
-            description: "Executive Multi-Format Report & Chart Studio (DeerFlow + GPT-Researcher): generates publication-ready HTML reports (with KPI cards, tables, Mermaid diagrams), A4 Unicode PDF (via Chrome CDP PrintToPDF), Word (.docx), Excel (.xlsx), PowerPoint (.pptx), and high-DPI charts ('chart' -> PNG returned to Vision).".to_string(),
+            description: "Executive Multi-Format Report & Chart Studio (Design Studio Theme + OfficeCLI QA): generates publication-ready HTML, A4 Unicode PDF (Chrome CDP), styled Word (.docx with cover, KPI cards, inline markdown bold/italic, styled tables, headers/footers & page numbers), formula-driven Excel (.xlsx with live SUM/AVERAGE/custom formulas, number formats, freeze panes, auto-filter, native charts & print setup), 16:9 widescreen PowerPoint (.pptx with 8 curated layouts: cover/section/kpi_cards/two_column/table/content_image/content/closing + speaker notes), and Vietnamese-safe high-DPI charts ('chart' -> PNG returned to Vision). Automatically validates via OfficeCLI when installed; set auto_preview=true to render PNG via [HQ_VISION_IMAGE] for visual self-critique.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -355,17 +356,48 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
                     "title": { "type": "string", "description": "Report or chart title" },
                     "subtitle": { "type": "string", "description": "Optional subtitle" },
                     "author": { "type": "string", "description": "Optional author label" },
-                    "content": { "type": "string", "description": "Full Markdown body (supports tables, ```mermaid blocks, and ![caption](/path/to/chart.png))" },
+                    "theme": { "type": "string", "description": "Optional HQ Design Studio theme id (e.g. corporate-executive, stripe-fintech, apple-liquid-glass, linear-precision, vietnamese-modern-saas, vietnamese-heritage, healthcare-trust, edtech-friendly)" },
+                    "auto_preview": { "type": "boolean", "description": "If true and OfficeCLI is installed, render generated docx/xlsx/pptx to PNG via [HQ_VISION_IMAGE] for visual QA" },
+                    "content": { "type": "string", "description": "Full Markdown body (supports bold/italic/code, blockquotes, lists, tables, ```mermaid blocks, and ![caption](/path/to/chart.png))" },
                     "kpis": { "type": "array", "items": { "type": "object" }, "description": "Optional KPI summary cards [{label, value, delta}]" },
-                    "sheets": { "type": "array", "items": { "type": "object" }, "description": "For xlsx: [{name, columns, rows}]" },
-                    "slides": { "type": "array", "items": { "type": "object" }, "description": "For pptx: [{title, bullets, image_path}]" },
+                    "sheets": { "type": "array", "items": { "type": "object" }, "description": "For xlsx: [{name, title?, columns, rows, number_formats?, auto_totals?, formulas?: [{cell, formula, format?, bold?}], charts?: [{type, title, cat_col, val_cols, anchor?, ylabel?}]}]" },
+                    "slides": { "type": "array", "items": { "type": "object" }, "description": "For pptx: [{layout?: 'section'|'kpi_cards'|'two_column'|'table'|'content_image'|'chart'|'content'|'closing', eyebrow?, title, subtitle?, bullets?, kpis?, left?: {title, bullets}, right?: {title, bullets}, table?: {columns, rows}, image_path?, notes?}]" },
                     "chart_type": { "type": "string", "enum": ["bar", "horizontal_bar", "line", "pie"] },
                     "labels": { "type": "array", "items": { "type": "string" }, "description": "Chart X/category labels" },
                     "values": { "type": "array", "items": { "type": "number" }, "description": "Chart numeric values" },
+                    "series": { "type": "array", "items": { "type": "object" }, "description": "Optional multi-series chart data [{name, values}]" },
                     "ylabel": { "type": "string", "description": "Optional Y-axis label" },
                     "output_path": { "type": "string", "description": "Optional output file path" }
                 },
                 "required": ["format", "title"]
+            }),
+        },
+        LlmToolDef {
+            name: "office_studio".to_string(),
+            description: "OfficeCLI Native Engine (iOfficeAI/OfficeCLI Apache-2.0 — single binary, NO Office/LibreOffice required): inspect, create, edit existing .docx/.xlsx/.pptx files via atomic JSON batch (stdin, zero shell quoting issues), query DOM/CSS selectors, validate OpenXML schema, check formatting/content issues, load specialized skills (word/excel/pptx/pitch-deck/financial-model/data-dashboard/academic-paper/morph-ppt), and render visual QA previews (view html -> Retina 2x PNG via [HQ_VISION_IMAGE]).".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["status", "install", "help", "load_skill", "create", "read", "get", "query", "batch", "validate", "preview"] },
+                    "path": { "type": "string", "description": "Path to .docx, .xlsx, or .pptx file" },
+                    "mode": { "type": "string", "enum": ["outline", "stats", "issues", "text", "annotated", "html"], "description": "For read action" },
+                    "node": { "type": "string", "description": "DOM/XPath node for get (e.g. '/slide[1]', '/body/p[2]', '/Sheet1/A1')" },
+                    "depth": { "type": "integer", "description": "Expansion depth for get (default 2)" },
+                    "selector": { "type": "string", "description": "CSS-like selector for query (e.g. 'paragraph[style=Normal]', 'shape[fill=FF0000]')" },
+                    "commands": { "type": "array", "items": { "type": "object" }, "description": "Atomic batch JSON commands [{command|op, path, parent?, type?, props?, after?, before?, selector?}]" },
+                    "best_effort": { "type": "boolean", "description": "Keep successful batch items even if some fail (default false = atomic rollback)" },
+                    "format": { "type": "string", "description": "Format for help/load_skill: docx|word|xlsx|excel|pptx|ppt" },
+                    "element": { "type": "string", "description": "Element name for help (e.g. paragraph, chart, table, shape, pivottable)" },
+                    "skill": { "type": "string", "description": "Specialized OfficeCLI skill name for load_skill (word, excel, pptx, pitch-deck, financial-model, data-dashboard, academic-paper, morph-ppt)" },
+                    "page": { "type": "integer", "description": "Page number for docx preview" },
+                    "start": { "type": "integer", "description": "Start line/slide for read/preview" },
+                    "end": { "type": "integer", "description": "End line/slide for read/preview" },
+                    "limit": { "type": "integer", "description": "Max items for view issues" },
+                    "json": { "type": "boolean", "description": "Return structured JSON output for help/get" },
+                    "auto_install": { "type": "boolean", "description": "Automatically download SHA256-verified OfficeCLI if missing" },
+                    "version": { "type": "string", "description": "Optional OfficeCLI release tag for install" }
+                },
+                "required": ["action"]
             }),
         },
         LlmToolDef {
@@ -549,6 +581,7 @@ pub fn tool_needs_permission(tool_name: &str) -> bool {
         "run_command"
             | "write_file"
             | "edit_file"
+            | "multi_edit"
             | "process_manage"
             | "desktop_control"
             | "browser_control"
@@ -560,7 +593,7 @@ pub fn tool_needs_permission(tool_name: &str) -> bool {
 pub fn tool_kind(tool_name: &str) -> &'static str {
     match tool_name {
         "read_file" | "list_dir" | "search_files" | "memory_read" | "session_search" => "read",
-        "write_file" | "edit_file" | "memory_write" | "skill_manager" | "plugin_manager" | "design_studio" => "edit",
+        "write_file" | "edit_file" | "memory_write" | "skill_manager" | "plugin_manager" | "design_studio" | "office_studio" => "edit",
         "run_command" | "process_manage" | "desktop_control" | "browser_control" | "python_exec" | "schedule_task" | "delegate_task" => "execute",
         "web_fetch" | "web_search" | "media_generate" | "chat_bridge" => "fetch",
         _ => "other",
@@ -670,6 +703,15 @@ pub fn tool_display_title(tool_name: &str, args: &Value) -> String {
             let fmt = args.get("format").and_then(|v| v.as_str()).unwrap_or("html");
             let t = args.get("title").and_then(|v| v.as_str()).unwrap_or("");
             format!("Report ({fmt}): {}", truncate_chars(t, 40))
+        }
+        "office_studio" => {
+            let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("status");
+            let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            if p.is_empty() {
+                format!("Office Studio: {act}")
+            } else {
+                format!("Office {act}: {}", short_path(p))
+            }
         }
         "data_analyzer" => {
             let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("profile");
@@ -791,6 +833,7 @@ pub async fn execute_tool(
         "project_analyzer" => analyzer::exec_project_analyzer(args, cwd).await,
         "document_reader" => docs::exec_document_reader(args, cwd).await,
         "report_generator" => reports::exec_report_generator(args, cwd, http, browser).await,
+        "office_studio" => office_cli::exec_office_studio(args, cwd, http, browser).await,
         "data_analyzer" => data_lab::exec_data_analyzer(args, cwd).await,
         "task_planner" => planner::exec_task_planner(args, storage),
         "schedule_task" => scheduler::exec_schedule_task(args, cwd, storage),
@@ -1427,6 +1470,22 @@ pub fn build_workspace_context(
         ctx.push_str("\n[HQ Agent SOUL.md — Quy tắc & Bản sắc tự học]\n");
         ctx.push_str(&truncate_chars(soul.trim(), 3000));
         ctx.push('\n');
+    }
+
+    // Inject active Task Plans so long autonomous runs resist context rot (Ralph/PEV pattern)
+    if let Ok(plans) = storage.list_plans() {
+        let active: Vec<_> = plans.into_iter().filter(|p| p.status == "active").take(2).collect();
+        if !active.is_empty() {
+            ctx.push_str("\n[Kế hoạch đang dang dở (Active Plans — ưu tiên hoàn tất)]\n");
+            for p in active {
+                let done = p.steps.iter().filter(|s| s.status == "done" || s.status == "skipped").count();
+                ctx.push_str(&format!("- Plan `{}` ({}/{}): {}\n", p.id, done, p.steps.len(), p.title));
+                for s in p.steps.iter().filter(|s| s.status == "in_progress" || s.status == "pending").take(4) {
+                    let ic = if s.status == "in_progress" { "[~]" } else { "[ ]" };
+                    ctx.push_str(&format!("  {}. {} {}\n", s.index, ic, truncate_chars(&s.title, 100)));
+                }
+            }
+        }
     }
 
     // Auto-inject top long-term memories so HQ Agent remembers facts across sessions without asking

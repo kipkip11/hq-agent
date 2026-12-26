@@ -48,19 +48,77 @@ Khi người dùng yêu cầu phân tích một dự án bất kỳ:\n\
             "executive-report-studio",
             "---\n\
 name: executive-report-studio\n\
-description: Quy trình viết báo cáo điều hành chuyên nghiệp đa định dạng (HTML, PDF A4, Word DOCX, Excel XLSX, PowerPoint PPTX, Biểu đồ Chart) lấy cảm hứng từ DeerFlow & GPT-Researcher.\n\
+description: Quy trình viết báo cáo điều hành chuyên nghiệp đa định dạng (HTML, PDF A4, Word DOCX, Excel XLSX, PowerPoint PPTX, Biểu đồ Chart) kết hợp OfficeCLI + Design Studio Theme + Visual QA Loop.\n\
 ---\n\
 # Executive Report Studio Workflow\n\n\
-Khi người dùng yêu cầu viết báo cáo:\n\
+Khi người dùng yêu cầu viết báo cáo hoặc bài trình bày:\n\
 1. **Thu thập bằng chứng thực tế**: Không bịa số liệu; luôn trích xuất số liệu thật bằng `project_analyzer`, `document_reader`, `data_analyzer`, `web_search` / `web_fetch`.\n\
-2. **Cấu trúc chuẩn điều hành**:\n\
+2. **Chọn đúng engine & skill chuyên sâu**:\n\
+   - **Tạo nhanh chuẩn đẹp / có sẵn dữ liệu**: `report_generator(format='docx'|'xlsx'|'pptx'|'pdf'|'html', theme='corporate-executive'|'stripe-fintech'|'vietnamese-modern-saas', auto_preview=true)`.\n\
+   - **Tạo nâng cao hoặc SỬA file `.docx/.xlsx/.pptx` có sẵn**: dùng `office_studio` (atomic JSON `batch`, `query`, `validate`, `preview`). Nạp thêm `office_studio(action='load_skill', skill='word'|'excel'|'pptx'|'pitch-deck'|'financial-model'|'data-dashboard')` khi cần.\n\
+3. **Cấu trúc chuẩn điều hành**:\n\
    - Tóm tắt điều hành (Executive Summary + 3–5 KPI nổi bật)\n\
    - Bối cảnh & Phương pháp phân tích\n\
-   - Phát hiện chi tiết (có bảng số liệu, sơ đồ Mermaid hoặc biểu đồ PNG tạo bằng `report_generator(format='chart')`)\n\
+   - Phát hiện chi tiết (bảng số liệu, biểu đồ PNG tiếng Việt `report_generator(format='chart')`, sơ đồ Mermaid)\n\
    - Phân tích rủi ro & Cơ hội\n\
    - Khuyến nghị hành động theo lộ trình (Ngắn hạn / Trung hạn / Dài hạn)\n\
-   - Nguồn trích dẫn & Phụ lục\n\
-3. **Xuất đúng định dạng người dùng cần**: Gọi `report_generator` với `format='pdf'` (hoặc `html`, `docx`, `xlsx`, `pptx`) và trả đường dẫn tệp rõ ràng.\n",
+4. **Kiểm chứng bắt buộc (Render → Look → Fix)**: Chạy `office_studio(action='validate', path=...)` và `office_studio(action='preview', path=...)` để tự soi ảnh `[HQ_VISION_IMAGE]` kiểm tra lỗi tràn chữ, chồng hình, vỡ dấu tiếng Việt trước khi bàn giao.\n",
+        ),
+        (
+            "hq-office-word-pro",
+            "---\n\
+name: hq-office-word-pro\n\
+description: Quy chuẩn thiết kế & chỉnh sửa báo cáo Word (.docx) chuyên nghiệp (tổng hợp tinh hoa OfficeCLI + anthropics/skills docx): cover block, KPI cards, inline markdown, dual DXA widths, header/footer/page numbers, tracked changes & Visual QA.\n\
+---\n\
+# HQ Office Word Pro Workflow\n\n\
+Khi tạo mới hoặc chỉnh sửa file Word (`.docx`):\n\
+1. **Tạo báo cáo điều hành mới**: Ưu tiên `report_generator(format='docx', theme=..., kpis=..., content=..., auto_preview=true)` — đã tích hợp khổ A4, lề chuẩn, header/footer + số trang `PAGE / NUMPAGES`, KPI cards, parse `**đậm**/*nghiêng*/code`, bảng zebra striping & font an toàn dấu tiếng Việt.\n\
+2. **Sửa file `.docx` có sẵn / template / comment / TOC / tracked changes**: Dùng `office_studio`:\n\
+   - Kiểm tra trước: `office_studio(action='read', path=..., mode='outline')` và `mode='text'`.\n\
+   - Sửa bằng JSON an toàn qua `office_studio(action='batch', path=..., commands=[...])` (atomic rollback, không lỗi shell/dấu `$`).\n\
+   - Khi chưa chắc tên thuộc tính: gọi `office_studio(action='help', format='docx', element='paragraph'|'table'|'field')` thay vì đoán.\n\
+3. **Quy chuẩn thẩm mỹ bắt buộc**:\n\
+   - Không để raw markdown `**` hay `*` trong văn bản.\n\
+   - Mọi heading đều bật `keep_with_next` để không mồ côi cuối trang.\n\
+   - Bảng có hàng tiêu đề nổi bật (`tblHeader`), `cantSplit`, shading `clear` (không dùng `solid` đen), padding thoáng và tổng độ rộng khớp lề giấy.\n\
+   - Font Unicode an toàn tiếng Việt (`Arial` / `Be Vietnam Pro` / `Times New Roman` tùy ngữ cảnh).\n\
+4. **Nghiệm thu**: Bắt buộc chạy `office_studio(action='validate', path=...)` và `preview` để nhìn ảnh trước khi gửi người dùng.\n",
+        ),
+        (
+            "hq-office-excel-pro",
+            "---\n\
+name: hq-office-excel-pro\n\
+description: Quy chuẩn xây dựng bảng tính & dashboard Excel (.xlsx) chuyên nghiệp (tổng hợp tinh hoa OfficeCLI financial-model/data-dashboard + anthropics/skills xlsx): công thức sống, number formats, zero formula errors, native charts & print setup.\n\
+---\n\
+# HQ Office Excel Pro Workflow\n\n\
+Khi tạo mới hoặc phân tích/sửa file Excel (`.xlsx`):\n\
+1. **Nguyên tắc vàng**:\n\
+   - **Mọi phép tính tổng hợp, trung bình, tăng trưởng, tỷ trọng PHẢI dùng công thức Excel sống (`=SUM(...)`, `=AVERAGE(...)`, `=IFERROR(...)`, `=(C2-B2)/B2`)** — TUYỆT ĐỐI không hardcode số đã tính tay.\n\
+   - Phân biệt màu rõ ràng: số nhập liệu (`Input`) màu xanh dương đậm `#1D4ED8`, công thức (`Formula`) màu đen `#000000`, tiêu đề nền màu chủ đạo chữ trắng.\n\
+   - Luôn đặt `number_format` đúng ngữ cảnh: `#,##0 \"₫\"` (VND), `$#,##0.00` (USD), `0.0%` (%), `#,##0` (số nguyên).\n\
+2. **Tạo workbook mới**: Dùng `report_generator(format='xlsx', theme=..., kpis=..., sheets=[{name, title, columns, rows, number_formats, auto_totals: true, formulas, charts}])` — tự sinh sheet `Tong_Quan` KPI, Freeze Panes, AutoFilter, hàng tổng cộng sống, biểu đồ native và cấu hình in ngang Fit-to-1-page-wide.\n\
+3. **Sửa file `.xlsx` có sẵn / mô hình tài chính nâng cao**: Dùng `office_studio` (`load_skill='financial-model'` hoặc `'data-dashboard'`, sau đó `batch` JSON + `validate` + `read(mode='issues')`).\n\
+4. **Kiểm tra lỗi công thức**: Tuyệt đối không bàn giao file còn `#REF!`, `#DIV/0!`, `#VALUE!`, `#NAME?`, `#N/A`, `#NUM!` hoặc cột bị cắt thành `###`.\n",
+        ),
+        (
+            "hq-office-pptx-pro",
+            "---\n\
+name: hq-office-pptx-pro\n\
+description: Quy chuẩn thiết kế PowerPoint (.pptx) 16:9 đẳng cấp điều hành (tổng hợp tinh hoa OfficeCLI pptx/pitch-deck + PPTAgent Visual Self-Correction + anthropics/skills pptx): đa dạng layout, visual rhythm, speaker notes & render → look → fix.\n\
+---\n\
+# HQ Office PPTX Pro Workflow\n\n\
+Khi tạo mới hoặc chỉnh sửa bài thuyết trình PowerPoint (`.pptx`):\n\
+1. **Lập dàn ý đa dạng bố cục (KHÔNG lặp 1 kiểu slide bullet nhàm chán)**:\n\
+   - Luôn phối ít nhất 4–5 loại layout khác nhau trong cùng deck: `cover` → `kpi_cards` → `two_column` → `table` → `chart` / `content_image` → `section` → `closing`.\n\
+   - Tối đa 1 thông điệp chính / 3–5 ý ngắn mỗi slide (không nhồi đoạn văn dài).\n\
+   - Luôn viết **`notes` (speaker notes)** tóm tắt ý cần nói cho người thuyết trình.\n\
+2. **Tạo deck 16:9 nhanh đẹp**:\n\
+   - Tạo biểu đồ độ phân giải cao trước bằng `report_generator(format='chart', theme=...)` nếu có số liệu.\n\
+   - Sau đó gọi `report_generator(format='pptx', theme=..., slides=[...], auto_preview=true)`.\n\
+3. **Tinh chỉnh sâu / Pitch Deck / Morph / Sửa file `.pptx` có sẵn**: Dùng `office_studio` (`load_skill='pptx'` hoặc `'pitch-deck'`/`'morph-ppt'`, `batch` JSON).\n\
+4. **Vòng lặp Tự kiểm tra Thị giác (PPTAgent Pattern — BẮT BUỘC)**:\n\
+   - Gọi `office_studio(action='validate', path=...)` và `office_studio(action='preview', path=..., start=1, end=...)`.\n\
+   - Quan sát kỹ ảnh `[HQ_VISION_IMAGE]` từng slide: kiểm tra chữ đè lên ảnh, tràn khung, vỡ dấu tiếng Việt, tương phản yếu, căn lề lệch. Nếu có lỗi → sửa bằng `office_studio(action='batch')` rồi preview lại trước khi bàn giao.\n",
         ),
         (
             "deep-research-storm",

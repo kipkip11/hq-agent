@@ -1,8 +1,8 @@
 [package]
 name = "hq-agent"
-version = "5.6.0"
+version = "6.0.0"
 edition = "2021"
-description = "HQ Agent v5.6 Universal Multi-LLM SuperAgent — Hybrid Rust + On-Demand Python (Model-Agnostic Brain: Universal OpenAI/Anthropic/Gemini Wire Adapter, Reasoning Params Auto-Adapt, Stream=False Fallback, Text-Embedded Tool Call Parser, Auto-Healing Provider/Hermes key_env Discovery, Action-First + Empty-Turn + Verification Guards, 31 Native Tools & HQ Design Studio Pro)"
+description = "HQ Agent v6.0 Logic-Driven Autonomous SuperAgent — Hybrid Rust + On-Demand Python (Risk-Tiered Autonomy Engine Tier 0-3, Ambiguity Resolution Heuristics, Exit-Code-Aware Reflexion & 3-State Circuit Breaker, Auto Reasoning Escalation, Plan-Completion Guard, Decision Ledger & Hard-Blocked Destructive Safety)"
 license = "MIT"
 
 [[bin]]

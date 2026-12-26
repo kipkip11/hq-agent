@@ -2226,3 +2226,69 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 }
+
+/// Shared color & typography contract exported to `reports.rs` so Word, Excel, PowerPoint,
+/// and charts share the same curated palettes & Vietnamese-safe fonts as HQ Design Studio.
+#[derive(Debug, Clone)]
+pub(crate) struct OfficeTheme {
+    pub id: String,
+    pub primary: String,   // hex without '#'
+    pub secondary: String, // hex without '#'
+    pub accent: String,    // hex without '#'
+    pub bg_light: String,  // hex without '#'
+    pub surface: String,   // hex without '#'
+    pub text_dark: String, // hex without '#'
+    pub muted: String,     // hex without '#'
+    pub border: String,    // hex without '#'
+    pub cover_bg: String,  // hex without '#'
+    pub font_body: String,
+    pub font_heading: String,
+}
+
+fn strip_hash(hex: &str) -> String {
+    hex.trim().trim_start_matches('#').to_uppercase()
+}
+
+fn first_font_name(stack: &str) -> String {
+    let raw = stack.split(',').next().unwrap_or("Arial").trim();
+    // Office apps reliably ship Arial/Calibri/Georgia; map CSS-only stacks safely
+    match raw {
+        "SF Pro Display" | "SF Pro Text" | "SF Mono" | "Geist" | "Geist Mono"
+        | "Inter" | "Plus Jakarta Sans" | "Space Grotesk" | "Outfit"
+        | "Lexend" | "Source Sans 3" | "DM Sans" => "Arial".to_string(),
+        _ => raw.to_string(),
+    }
+}
+
+pub(crate) fn resolve_office_theme(theme_id: &str) -> OfficeTheme {
+    let q = theme_id.trim().to_lowercase();
+    let preset = STYLE_PRESETS
+        .iter()
+        .find(|p| p.id == q)
+        .or_else(|| {
+            if q.is_empty() {
+                None
+            } else {
+                STYLE_PRESETS
+                    .iter()
+                    .find(|p| p.id.contains(&q) || p.keywords.iter().any(|k| q.contains(k)))
+            }
+        })
+        .or_else(|| STYLE_PRESETS.iter().find(|p| p.id == "corporate-executive"))
+        .unwrap_or(&STYLE_PRESETS[0]);
+
+    OfficeTheme {
+        id: preset.id.to_string(),
+        primary: strip_hash(preset.primary),
+        secondary: strip_hash(preset.secondary),
+        accent: strip_hash(preset.accent),
+        bg_light: strip_hash(preset.bg_light),
+        surface: strip_hash(preset.surface_light),
+        text_dark: strip_hash(preset.text_light),
+        muted: strip_hash(preset.muted_light),
+        border: strip_hash(preset.border_light),
+        cover_bg: strip_hash(preset.bg_dark),
+        font_body: first_font_name(preset.body_font),
+        font_heading: first_font_name(preset.display_font),
+    }
+}

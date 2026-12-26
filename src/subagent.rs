@@ -1,8 +1,10 @@
+use crate::autonomy;
 use crate::browser::BrowserManager;
 use crate::config::HqAgentConfig;
 use crate::mcp::McpManager;
 use crate::process_mgr::ProcessManager;
 use crate::providers::{self, LlmMessage, LlmStreamEvent};
+use crate::security;
 use crate::storage::Storage;
 use crate::token_opt;
 use crate::tools::{self, truncate_chars};
@@ -206,20 +208,54 @@ pub async fn run_subagent_task(
             }
         } else {
             for tc in &turn.tool_calls {
-                let out = match tools::execute_tool(
-                    &tc.name,
-                    &tc.arguments,
-                    cwd,
-                    storage,
-                    http,
-                    mcp,
-                    procs,
-                    browser,
-                )
-                .await
-                {
-                    Ok(s) => s,
-                    Err(e) => format!("Tool error: {e}"),
+                let mut assessment = autonomy::classify_tool_risk(&tc.name, &tc.arguments, cwd);
+                if tc.name == "python_exec" && assessment.tier != autonomy::RiskTier::Tier3 {
+                    let code = tc
+                        .arguments
+                        .get("code")
+                        .or_else(|| tc.arguments.get("script"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if !code.trim().is_empty() {
+                        let ast = security::audit_python_ast("python_exec", code).await;
+                        if ast.risk_level == "high" {
+                            assessment = autonomy::RiskAssessment {
+                                tier: autonomy::RiskTier::Tier3,
+                                reason: ast.findings.first().cloned().unwrap_or_else(|| "High-risk Python AST".to_string()),
+                                reversible: false,
+                            };
+                        }
+                    }
+                }
+                let out = if assessment.tier == autonomy::RiskTier::Tier3 {
+                    let _ = storage.record_decision(
+                        &format!("subagent:{role}"),
+                        "tier3_hard_block",
+                        assessment.tier.label(),
+                        &tc.name,
+                        &tools::tool_display_title(&tc.name, &tc.arguments),
+                        &assessment.reason,
+                    );
+                    format!(
+                        "Permission denied (Tier 3 Hard-Block): {} — Subagent cannot execute irreversible/dangerous actions.",
+                        assessment.reason
+                    )
+                } else {
+                    match tools::execute_tool(
+                        &tc.name,
+                        &tc.arguments,
+                        cwd,
+                        storage,
+                        http,
+                        mcp,
+                        procs,
+                        browser,
+                    )
+                    .await
+                    {
+                        Ok(s) => s,
+                        Err(e) => format!("Tool error: {e}"),
+                    }
                 };
                 messages.push(LlmMessage {
                     role: "tool".to_string(),
