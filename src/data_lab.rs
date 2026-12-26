@@ -198,6 +198,7 @@ mod tests {
     use std::fs;
 
     #[tokio::test]
+    #[ignore = "Live Python data stack integration test (requires pandas/numpy/sklearn/tabulate in Gateway .venv)"]
     async fn data_analyzer_all_actions_have_valid_python_indent() {
         // Gracefully skip on minimal CI runners without Gateway .venv (pandas/sklearn/tabulate)
         let probe = py_worker::run_python_snippet(
