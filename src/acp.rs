@@ -652,11 +652,11 @@ impl AcpServer {
         // protocol reminding them to call real tools first rather than chatting passively.
         if providers::is_compact_or_weak_model(&model_name) {
             dynamic_system.push_str(
-                "\n[Chế độ Tối ưu Đa-Model (Action-First + Hashline Boost)]\n\
+                "\n[Chế độ Tối ưu Đa-Model (Action-First + Hashline + Live UI Boost)]\n\
                 - Bước 1: Gọi ngay tool (`list_dir`, `search_files`, `read_file`, `run_command`) để kiểm tra sự thật trước khi trả lời.\n\
-                - Bước 2: Khi sửa code có sẵn, ưu tiên `read_file(hashline=true)` rồi gọi `edit_file(path, start_ref='LINE#HASH', end_ref='LINE#HASH', replacement='...')` để tránh lỗi copy sai thụt lề.\n\
-                - Bước 3: Sau khi sửa, chạy kiểm tra (`verify_project` hoặc `run_command`) và đọc kỹ cảnh báo `SYNTAX_ERROR` / `SMART ERROR CONTEXT` nếu có.\n\
-                - Bước 4: Không lặp lại lệnh lỗi giống hệt; chỉ kết luận dựa trên kết quả thật từ tool.\n",
+                - Bước 2: Với lỗi giao diện / web server (localhost), KHÔNG chỉ curl API JSON — bắt buộc gọi `browser_control(action='audit_page', url='http://localhost:<port>')` để kiểm tra console errors, JS exceptions, network 4xx/5xx, DOM/CSS metrics và ảnh chụp thật.\n\
+                - Bước 3: Khi sửa code có sẵn, ưu tiên `read_file(hashline=true)` rồi gọi `edit_file(path, start_ref='LINE#HASH', end_ref='LINE#HASH', replacement='...')`. Server chạy nền dùng `process_manage(action='start')`.\n\
+                - Bước 4: Sau khi sửa, chạy kiểm tra (`verify_project`, `browser_control(action='audit_page')` hoặc `run_command`) và đọc kỹ cảnh báo `SYNTAX_ERROR` / `UI_FAIL` trước khi kết luận.\n",
             );
             // P0 v6.2 Architect–Editor Auto-Split (opt-in when user configures `reasoning_model`):
             // For non-trivial prompts on a weak/local model (e.g. Qwen 9B/14B), ask `reasoning_model`
@@ -779,6 +779,8 @@ impl AcpServer {
         let mut last_assistant_reply = String::new();
         // v5.4 Cognitive Self-Verification, v5.5 Action-First & v6.0 Autonomy Engine State
         let mut edited_code_files: Vec<String> = Vec::new();
+        let mut last_audited_url: Option<String> = None;
+        let mut ran_ui_verify_after_edit = true;
         let mut ran_verification = false;
         let mut verification_nudged = false;
         let mut repetition_nudged = false;
@@ -1162,16 +1164,22 @@ impl AcpServer {
                     ran_verification,
                     &edited_code_files,
                 );
-                if ((!edited_code_files.is_empty() && !ran_verification) || unbacked_claim)
+                let needs_ui_recheck = !ran_ui_verify_after_edit && last_audited_url.is_some();
+                if ((!edited_code_files.is_empty() && !ran_verification) || unbacked_claim || needs_ui_recheck)
                     && !verification_nudged
                     && _step + 1 < max_turns
                 {
                     verification_nudged = true;
                     let sample: Vec<String> = edited_code_files.iter().take(5).cloned().collect();
-                    let prefix = if unbacked_claim {
-                        "Bạn vừa khẳng định test/build đã pass nhưng CHƯA có lượt kiểm chứng PASS nào trong phiên này."
+                    let prefix = if needs_ui_recheck {
+                        format!(
+                            "Bạn vừa sửa file giao diện nhưng CHƯA chạy lại `browser_control(action='audit_page', url='{}')` đạt `UI_PASS` (curl API không đủ để xác nhận giao diện).",
+                            last_audited_url.as_deref().unwrap_or("")
+                        )
+                    } else if unbacked_claim {
+                        "Bạn vừa khẳng định test/build đã pass nhưng CHƯA có lượt kiểm chứng PASS nào trong phiên này.".to_string()
                     } else {
-                        "Bạn vừa chỉnh sửa file mã nguồn nhưng chưa có lượt kiểm chứng PASS nào (`verify_project` hoặc `run_command` exit code 0)."
+                        "Bạn vừa chỉnh sửa file mã nguồn nhưng chưa có lượt kiểm chứng PASS nào (`verify_project` hoặc `run_command` exit code 0).".to_string()
                     };
                     messages.push(LlmMessage {
                         role: "user".to_string(),
@@ -1526,6 +1534,21 @@ impl AcpServer {
                                 if is_verifiable_code_file(f) && !edited_code_files.contains(f) {
                                     edited_code_files.push(f.clone());
                                 }
+                                if is_ui_file(f) {
+                                    ran_ui_verify_after_edit = false;
+                                }
+                            }
+                        }
+                        if tc.name == "browser_control" {
+                            if let Some(u) = tc.arguments.get("url").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                                last_audited_url = Some(u.trim().to_string());
+                            }
+                            if matches!(
+                                tc.arguments.get("action").and_then(|v| v.as_str()).unwrap_or(""),
+                                "audit_page" | "audit_diff" | "verify_ui" | "verify_flow"
+                            ) && (tool_output.contains("UI_PASS") || tool_output.contains("FLOW_PASS"))
+                            {
+                                ran_ui_verify_after_edit = true;
                             }
                         }
                         if tc.name == "task_planner" {
@@ -1864,12 +1887,18 @@ pub(crate) fn is_failover_eligible_error(err: &str) -> bool {
         || low.contains("unexpected eof")
 }
 
+pub(crate) fn is_ui_file(path: &str) -> bool {
+    let low = path.trim().to_lowercase();
+    let ext = low.rsplit('.').next().unwrap_or("");
+    matches!(ext, "html" | "htm" | "css" | "scss" | "vue" | "svelte" | "astro" | "tsx" | "jsx")
+}
+
 pub(crate) fn is_verifiable_code_file(path: &str) -> bool {
     let low = path.trim().to_lowercase();
     let ext = low.rsplit('.').next().unwrap_or("");
     matches!(
         ext,
-        "rs" | "py" | "ts" | "tsx" | "js" | "jsx" | "dart" | "go" | "java" | "kt" | "swift" | "c" | "cpp" | "h" | "hpp" | "cs" | "rb" | "php"
+        "rs" | "py" | "ts" | "tsx" | "js" | "jsx" | "dart" | "go" | "java" | "kt" | "swift" | "c" | "cpp" | "h" | "hpp" | "cs" | "rb" | "php" | "html" | "htm" | "css" | "scss" | "vue" | "svelte" | "astro"
     )
 }
 
@@ -1879,6 +1908,10 @@ pub(crate) fn is_verification_tool_call(tool_name: &str, args: &Value) -> bool {
         "verify_project" => matches!(
             args.get("action").and_then(|v| v.as_str()).unwrap_or(""),
             "run"
+        ),
+        "browser_control" => matches!(
+            args.get("action").and_then(|v| v.as_str()).unwrap_or(""),
+            "audit_page" | "audit_diff" | "verify_ui" | "verify_flow"
         ),
         "code_intel" => args
             .get("action")

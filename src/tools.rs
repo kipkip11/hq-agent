@@ -157,7 +157,7 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
         },
         LlmToolDef {
             name: "run_command".to_string(),
-            description: "Run a shell command in the workspace (default local) or inside a Docker container / remote SSH host, returning stdout, stderr, and exit code.".to_string(),
+            description: "Run a shell command in the workspace (default local) or inside a Docker container / remote SSH host, returning stdout, stderr, and exit code. For long-running web servers/daemons, use process_manage(action='start') instead of running foreground here.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -290,12 +290,18 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
         },
         LlmToolDef {
             name: "browser_control".to_string(),
-            description: "Control real Chrome/Edge browser via native Rust CDP WebSocket with persistent named login profiles (zero Playwright bloat) and URL/SSRF safety guard: open, navigate, snapshot_dom, click, type, extract_text, eval_js, screenshot, upload_file, handle_dialog, get_cookies, set_cookie, download_wait, tabs, list_profiles, close.".to_string(),
+            description: "Native Rust CDP Browser & Full-Stack UI Auditor (inspired by agent-browser + chrome-devtools-mcp): audit_page (console, JS exceptions, network, culprits w/ selectors & computed styles, contrast, responsive matrix, dark mode, screenshot), audit_diff (before/after metric + pixel diff PNG), inspect_styles, snapshot_a11y (compact AXTree), verify_flow (E2E steps w/ covered/hidden click checks), open, navigate, snapshot_dom, click, type, extract_text, eval_js, screenshot, upload_file, handle_dialog, get_cookies, set_cookie, download_wait, tabs, list_profiles, close.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["open", "navigate", "snapshot_dom", "click", "type", "extract_text", "eval_js", "screenshot", "upload_file", "handle_dialog", "get_cookies", "set_cookie", "download_wait", "tabs", "list_profiles", "close"] },
-                    "url": { "type": "string", "description": "Target URL (for open/navigate/set_cookie)" },
+                    "action": { "type": "string", "enum": ["audit_page", "audit_diff", "inspect_styles", "snapshot_a11y", "verify_flow", "open", "navigate", "snapshot_dom", "click", "type", "extract_text", "eval_js", "screenshot", "upload_file", "handle_dialog", "get_cookies", "set_cookie", "download_wait", "tabs", "list_profiles", "close"] },
+                    "url": { "type": "string", "description": "Target URL (for audit_page/audit_diff/open/navigate/set_cookie)" },
+                    "viewport": { "type": "string", "enum": ["desktop", "tablet", "mobile", "matrix"], "description": "Viewport preset ('matrix' audits 1440x900 + 768x1024 + 390x844 in one call)" },
+                    "dark_mode": { "type": "boolean", "description": "Emulate prefers-color-scheme: dark during audit_page" },
+                    "save_baseline": { "type": "string", "description": "Save audit snapshot under this baseline ID for before/after diffing" },
+                    "baseline_id": { "type": "string", "description": "Baseline ID to compare against in audit_diff / compare_baseline" },
+                    "steps": { "type": "array", "description": "Ordered E2E flow steps for verify_flow: [{action: navigate|click|type|wait_ms|assert_text|assert_visible, url?, selector?, text?, submit?, ms?}]" },
+                    "screenshot": { "type": "boolean", "description": "Capture PNG screenshot during audit_page (default true)" },
                     "profile": { "type": "string", "description": "Optional persistent browser profile name (e.g. 'default', 'work') to preserve cookies & logins across sessions" },
                     "index": { "type": "integer", "description": "Element index from snapshot_dom (for click/type/upload_file)" },
                     "selector": { "type": "string", "description": "CSS selector (for click/type/extract_text/upload_file)" },

@@ -38,10 +38,12 @@ pub const TOOL_GROUPS: &[ToolGroupSpec] = &[
     },
     ToolGroupSpec {
         id: "browser",
-        summary: "Real Chrome/Edge CDP automation (persistent profiles, DOM snapshot, click, type, eval_js, screenshot) + web search & fetch",
+        summary: "Real Chrome/Edge CDP automation & Live UI Auditor (audit_page: console errors, uncaught JS exceptions, failed requests, DOM/CSS metrics + screenshot; persistent profiles, click, type, eval_js) + web search & fetch",
         tools: &["browser_control", "web_search", "web_fetch"],
         keywords: &[
-            "browser", "trình duyệt", "chrome", "edge", "http://", "https://", "website", "trang web",
+            "browser", "trình duyệt", "chrome", "edge", "http://", "https://", "localhost", "website", "trang web",
+            "giao diện", "ui ", " ux", "ui/ux", "web ", "css", "html", "frontend", "trang trắng",
+            "không hiển thị", "không thấy", "lỗi hiển thị", "render", "console", "audit_page",
             "tìm trên mạng", "search web", "lên mạng", "github.com", "crawl", "scrape", "snapshot_dom",
             "scrapling", "css selector", "cào dữ liệu", "trích xuất web",
         ],
@@ -480,5 +482,7 @@ mod tests {
         assert!(detect_intent_groups("Hãy thiết kế giao diện app di động Flutter chuẩn Liquid Glass").contains("design"));
         assert!(detect_intent_groups("Design a Swiss poster and logo SVG with WCAG contrast audit").contains("design"));
         assert!(!detect_intent_groups("Fix the SQLite connection leak in storage.rs").contains("design"));
+        assert!(detect_intent_groups("Sửa dự án tonghoptintuc bị lỗi giao diện không thấy gì").contains("browser"));
+        assert!(detect_intent_groups("Kiểm tra trang web localhost:8090 bị trang trắng").contains("browser"));
     }
 }

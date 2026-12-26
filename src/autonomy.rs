@@ -672,6 +672,16 @@ pub fn is_tool_output_failure(tool_name: &str, output: &str) -> bool {
             return code != 0;
         }
     }
+    if tool_name == "browser_control"
+        && (output.contains("VERDICT: UI_FAIL")
+            || output.contains("OVERALL VERDICT: UI_FAIL")
+            || output.contains("VERDICT: FLOW_FAIL"))
+    {
+        return true;
+    }
+    if tool_name == "verify_project" && output.contains("VERIFICATION_FAIL") {
+        return true;
+    }
     false
 }
 

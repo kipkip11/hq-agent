@@ -463,19 +463,25 @@ impl BrowserManager {
             }
             "click" => {
                 let sel = resolve_element_selector(args)?;
-                let js = format!(
-                    r#"(() => {{
-                        const el = document.querySelector({sel});
-                        if (!el) return 'NOT_FOUND';
-                        el.scrollIntoView({{block: 'center'}});
-                        el.click();
-                        return 'CLICKED: ' + el.tagName + ' ' + (el.innerText || '').trim().slice(0, 60);
-                    }})()"#,
-                    sel = serde_json::to_string(&sel).unwrap_or_else(|_| "\"\"".to_string())
-                );
+                let js = crate::ui_audit::build_actionable_click_js(&sel);
                 let res = self.eval_js(&ws_url, &js).await?;
+                let raw = res.as_str().unwrap_or("{}");
+                let parsed: Value = serde_json::from_str(raw).unwrap_or_else(|_| json!({ "ok": true, "raw": raw }));
+                if !parsed.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    let err_code = parsed.get("error").and_then(|v| v.as_str()).unwrap_or("CLICK_FAILED");
+                    let blocker = parsed.get("blocker").and_then(|v| v.as_str()).unwrap_or("");
+                    return Err(if blocker.is_empty() {
+                        format!("Click failed ({err_code}) on selector '{sel}'. Check snapshot_a11y/snapshot_dom or fix CSS visibility.")
+                    } else {
+                        format!("Click blocked ({err_code}) on '{sel}' — covered by '{blocker}'.")
+                    });
+                }
                 sleep(Duration::from_millis(600)).await;
-                Ok(res.as_str().unwrap_or("Clicked").to_string())
+                Ok(format!(
+                    "CLICKED: {} {}",
+                    parsed.get("tag").and_then(|v| v.as_str()).unwrap_or(""),
+                    parsed.get("text").and_then(|v| v.as_str()).unwrap_or("")
+                ))
             }
             "type" => {
                 let sel = resolve_element_selector(args)?;
@@ -558,6 +564,255 @@ impl BrowserManager {
                     "Captured browser screenshot of {cur_url}.\n[HQ_VISION_IMAGE:{}]",
                     path.display()
                 ))
+            }
+            "audit_page" | "verify_ui" | "audit_diff" => {
+                let url = args
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&cur_url)
+                    .trim();
+                crate::security::validate_safe_url(url, false)?;
+                let viewport = args
+                    .get("viewport")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("desktop")
+                    .trim()
+                    .to_lowercase();
+                let dark_mode = args
+                    .get("dark_mode")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let wait_ms = args
+                    .get("wait_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(2500)
+                    .clamp(600, 15_000);
+                let take_shot = args
+                    .get("screenshot")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let save_baseline_id = args
+                    .get("save_baseline")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let diff_baseline_id = if action == "audit_diff" {
+                    args.get("baseline_id")
+                        .or_else(|| args.get("compare_baseline"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or(Some("default"))
+                } else {
+                    args.get("compare_baseline")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                };
+
+                let specs = crate::ui_audit::viewport_spec(&viewport);
+                if specs.len() > 1 {
+                    let mut matrix_reports = Vec::new();
+                    let mut overall_pass = true;
+                    let mut last_shot = String::new();
+                    for (label, vw, vh, dpr, is_mob) in specs {
+                        let (rep_text, verdict, _, _, _, _, _, shot_path) = self
+                            .audit_page_single_cdp(&ws_url, url, label, vw, vh, dpr, is_mob, dark_mode, wait_ms, take_shot)
+                            .await?;
+                        if verdict != "UI_PASS" {
+                            overall_pass = false;
+                        }
+                        if let Some(sp) = shot_path {
+                            last_shot = format!("\n[HQ_VISION_IMAGE:{}]", sp.display());
+                        }
+                        matrix_reports.push(rep_text);
+                    }
+                    let ov = if overall_pass { "UI_PASS" } else { "UI_FAIL" };
+                    Ok(format!(
+                        "# Responsive UI Audit Matrix (`{url}` | dark_mode={dark_mode})\n**OVERALL VERDICT: {ov}**\n\n{}{last_shot}",
+                        matrix_reports.join("\n\n---\n\n")
+                    ))
+                } else {
+                    let (label, vw, vh, dpr, is_mob) = specs[0];
+                    let (mut rep_text, _verdict, doc_st, c_cnt, e_cnt, n_cnt, metrics, shot_path) = self
+                        .audit_page_single_cdp(&ws_url, url, label, vw, vh, dpr, is_mob, dark_mode, wait_ms, take_shot)
+                        .await?;
+                    if let Some(bid) = save_baseline_id {
+                        let bl = crate::ui_audit::UiBaseline {
+                            id: bid.to_string(),
+                            url: url.to_string(),
+                            viewport: format!("{vw}x{vh}"),
+                            captured_at: Utc::now().to_rfc3339(),
+                            doc_status: doc_st,
+                            console_errors: c_cnt,
+                            page_exceptions: e_cnt,
+                            failed_requests: n_cnt,
+                            metrics: metrics.clone(),
+                            screenshot_path: shot_path.as_ref().map(|p| p.display().to_string()),
+                        };
+                        let saved = crate::ui_audit::save_baseline(&bl)?;
+                        rep_text.push_str(&format!("\n- Baseline saved: `{bid}` ({})", saved.display()));
+                    }
+                    if let Some(bid) = diff_baseline_id {
+                        match crate::ui_audit::load_baseline(bid) {
+                            Ok(before) => {
+                                let delta = crate::ui_audit::compute_metric_diff(&before, &metrics, c_cnt, e_cnt, n_cnt);
+                                rep_text.push_str(&format!(
+                                    "\n\n## Before/After Diff vs baseline `{bid}`\n```json\n{}\n```",
+                                    serde_json::to_string_pretty(&delta).unwrap_or_else(|_| delta.to_string())
+                                ));
+                                if let (Some(bp_str), Some(ref ap)) = (before.screenshot_path.as_deref(), &shot_path) {
+                                    let diff_out = state_dir()
+                                        .join("screenshots")
+                                        .join(format!("ui_diff_{}.png", Utc::now().format("%Y%m%d_%H%M%S")));
+                                    if let Some((pct, dp)) = crate::ui_audit::compute_pixel_diff_png(std::path::Path::new(bp_str), ap, &diff_out).await {
+                                        rep_text.push_str(&format!(
+                                            "\n- Pixel Diff: **{pct}%** changed\n[HQ_VISION_IMAGE:{}]",
+                                            dp.display()
+                                        ));
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                rep_text.push_str(&format!("\n- Diff skipped: {e}"));
+                            }
+                        }
+                    }
+                    if let Some(sp) = shot_path {
+                        rep_text.push_str(&format!("\n[HQ_VISION_IMAGE:{}]", sp.display()));
+                    }
+                    Ok(rep_text)
+                }
+            }
+            "inspect_styles" => {
+                let sel = args
+                    .get("selector")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("Missing 'selector' for browser_control(inspect_styles).")?;
+                let js = crate::ui_audit::build_inspect_styles_js(sel);
+                let res = self.eval_js(&ws_url, &js).await?;
+                let raw = res.as_str().unwrap_or("{}");
+                let parsed: Value = serde_json::from_str(raw).unwrap_or_else(|_| json!({}));
+                Ok(format!(
+                    "# Computed Styles for `{sel}` ({cur_url})\n```json\n{}\n```",
+                    serde_json::to_string_pretty(&parsed).unwrap_or_else(|_| raw.to_string())
+                ))
+            }
+            "snapshot_a11y" => {
+                let _ = self.cdp_call(&ws_url, "Accessibility.enable", json!({})).await;
+                let res = self
+                    .cdp_call(&ws_url, "Accessibility.getFullAXTree", json!({}))
+                    .await?;
+                let nodes = res
+                    .get("nodes")
+                    .and_then(|v| v.as_array())
+                    .map(|v| v.as_slice())
+                    .unwrap_or(&[]);
+                let tree = crate::ui_audit::format_ax_tree(nodes, 120);
+                Ok(format!(
+                    "# Accessibility Tree ({cur_title} | {cur_url})\n{tree}"
+                ))
+            }
+            "verify_flow" => {
+                let steps = args
+                    .get("steps")
+                    .and_then(|v| v.as_array())
+                    .ok_or("Missing 'steps' array for browser_control(verify_flow).")?;
+                if steps.is_empty() {
+                    return Err("'steps' array must not be empty.".to_string());
+                }
+                let mut logs: Vec<String> = Vec::new();
+                let mut all_ok = true;
+                for (i, st) in steps.iter().enumerate() {
+                    let act = st.get("action").and_then(|v| v.as_str()).unwrap_or("").trim().to_lowercase();
+                    let sel = st.get("selector").and_then(|v| v.as_str()).unwrap_or("");
+                    match act.as_str() {
+                        "navigate" | "open" => {
+                            let u = st.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                            crate::security::validate_safe_url(u, false)?;
+                            let _ = self.cdp_call(&ws_url, "Page.navigate", json!({ "url": u })).await?;
+                            let ms = st.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(1500).clamp(200, 10_000);
+                            sleep(Duration::from_millis(ms)).await;
+                            logs.push(format!("[{}] PASS navigate {u}", i + 1));
+                        }
+                        "click" => {
+                            let js = crate::ui_audit::build_actionable_click_js(sel);
+                            let res = self.eval_js(&ws_url, &js).await?;
+                            let parsed: Value = res.as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or(json!({}));
+                            if parsed.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                sleep(Duration::from_millis(450)).await;
+                                logs.push(format!("[{}] PASS click {sel}", i + 1));
+                            } else {
+                                all_ok = false;
+                                logs.push(format!("[{}] FAIL click {sel}: {}", i + 1, parsed));
+                                break;
+                            }
+                        }
+                        "type" => {
+                            let txt = st.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                            let submit = st.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
+                            let js = format!(
+                                r#"(() => {{ const el = document.querySelector({}); if (!el) return false; el.focus(); el.value = {}; el.dispatchEvent(new Event('input', {{bubbles:true}})); el.dispatchEvent(new Event('change', {{bubbles:true}})); if ({}) {{ if (el.form) el.form.submit(); else el.dispatchEvent(new KeyboardEvent('keydown', {{key:'Enter',bubbles:true}})); }} return true; }})()"#,
+                                serde_json::to_string(sel).unwrap_or_default(),
+                                serde_json::to_string(txt).unwrap_or_default(),
+                                if submit { "true" } else { "false" }
+                            );
+                            let ok = self.eval_js(&ws_url, &js).await?.as_bool().unwrap_or(false);
+                            if ok {
+                                sleep(Duration::from_millis(400)).await;
+                                logs.push(format!("[{}] PASS type {sel}", i + 1));
+                            } else {
+                                all_ok = false;
+                                logs.push(format!("[{}] FAIL type {sel}: NOT_FOUND", i + 1));
+                                break;
+                            }
+                        }
+                        "wait_ms" | "wait" => {
+                            let ms = st.get("ms").or_else(|| st.get("wait_ms")).and_then(|v| v.as_u64()).unwrap_or(800).clamp(100, 10_000);
+                            sleep(Duration::from_millis(ms)).await;
+                            logs.push(format!("[{}] PASS wait {ms}ms", i + 1));
+                        }
+                        "assert_text" => {
+                            let needle = st.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                            let js = format!(
+                                "(() => {{ const el = document.querySelector({}); const t = el ? (el.innerText||'') : ''; return t.includes({}); }})()",
+                                serde_json::to_string(if sel.is_empty() { "body" } else { sel }).unwrap_or_default(),
+                                serde_json::to_string(needle).unwrap_or_default()
+                            );
+                            let ok = self.eval_js(&ws_url, &js).await?.as_bool().unwrap_or(false);
+                            if ok {
+                                logs.push(format!("[{}] PASS assert_text '{needle}'", i + 1));
+                            } else {
+                                all_ok = false;
+                                logs.push(format!("[{}] FAIL assert_text '{needle}' not found in '{sel}'", i + 1));
+                                break;
+                            }
+                        }
+                        "assert_visible" => {
+                            let js = format!(
+                                "(() => {{ const el = document.querySelector({}); if (!el) return false; const st=getComputedStyle(el); const r=el.getBoundingClientRect(); return st.display!=='none'&&st.visibility!=='hidden'&&parseFloat(st.opacity)>0.05&&r.width>1&&r.height>1; }})()",
+                                serde_json::to_string(sel).unwrap_or_default()
+                            );
+                            let ok = self.eval_js(&ws_url, &js).await?.as_bool().unwrap_or(false);
+                            if ok {
+                                logs.push(format!("[{}] PASS assert_visible {sel}", i + 1));
+                            } else {
+                                all_ok = false;
+                                logs.push(format!("[{}] FAIL assert_visible {sel}", i + 1));
+                                break;
+                            }
+                        }
+                        _ => {
+                            all_ok = false;
+                            logs.push(format!("[{}] FAIL unsupported flow action '{act}'", i + 1));
+                            break;
+                        }
+                    }
+                }
+                let verdict = if all_ok { "FLOW_PASS" } else { "FLOW_FAIL" };
+                Ok(format!("# Interactive UI Flow Verification\n**VERDICT: {verdict}**\n{}", logs.join("\n")))
             }
             "upload_file" => {
                 let sel = resolve_element_selector(args)?;
@@ -688,9 +943,295 @@ impl BrowserManager {
                 }
             }
             _ => Err(format!(
-                "Unsupported browser_control action '{action}'. Use: open, navigate, snapshot_dom, click, type, extract_text, eval_js, screenshot, upload_file, handle_dialog, get_cookies, set_cookie, download_wait, tabs, list_profiles, close."
+                "Unsupported browser_control action '{action}'. Use: open, navigate, audit_page, audit_diff, inspect_styles, snapshot_a11y, verify_flow, snapshot_dom, click, type, extract_text, eval_js, screenshot, upload_file, handle_dialog, get_cookies, set_cookie, download_wait, tabs, list_profiles, close."
             )),
         }
+    }
+
+    /// Runtime Web UI Auditor (v6.5.0 — culprits, dark mode, responsive matrix, baseline diff):
+    #[allow(clippy::too_many_arguments)]
+    async fn audit_page_single_cdp(
+        &self,
+        ws_url: &str,
+        url: &str,
+        vp_label: &str,
+        vw: u64,
+        vh: u64,
+        dpr: f64,
+        is_mobile: bool,
+        dark_mode: bool,
+        wait_ms: u64,
+        take_shot: bool,
+    ) -> Result<(String, &'static str, Option<u64>, usize, usize, usize, Value, Option<PathBuf>), String> {
+        let (mut ws, _) = timeout(
+            Duration::from_secs(10),
+            tokio_tungstenite::connect_async(ws_url),
+        )
+        .await
+        .map_err(|_| "CDP WebSocket connect timed out")?
+        .map_err(|e| format!("CDP WebSocket error: {e}"))?;
+
+        let mut next_id = self.cmd_id.fetch_add(15, Ordering::SeqCst);
+        let mut send_cmd = |method: &str, params: Value| {
+            let id = next_id;
+            next_id += 1;
+            let msg = json!({ "id": id, "method": method, "params": params });
+            (id, Message::Text(msg.to_string().into()))
+        };
+
+        let mut console_errors: Vec<String> = Vec::new();
+        let mut page_exceptions: Vec<String> = Vec::new();
+        let mut failed_requests: Vec<String> = Vec::new();
+        let mut req_urls: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+
+        // 1. Viewport preset + optional dark mode emulation
+        let (_, m_vp) = send_cmd(
+            "Emulation.setDeviceMetricsOverride",
+            json!({ "width": vw, "height": vh, "deviceScaleFactor": dpr, "mobile": is_mobile }),
+        );
+        let _ = ws.send(m_vp).await;
+        if dark_mode {
+            let (_, m_dm) = send_cmd(
+                "Emulation.setEmulatedMedia",
+                json!({ "features": [{ "name": "prefers-color-scheme", "value": "dark" }] }),
+            );
+            let _ = ws.send(m_dm).await;
+        }
+
+        // 2. Enable Runtime/Network/Page & disable HTTP cache so fresh edits are always audited
+        for (method, params) in [
+            ("Page.enable", json!({})),
+            ("Runtime.enable", json!({})),
+            ("Network.enable", json!({})),
+            ("Network.setCacheDisabled", json!({ "cacheDisabled": true })),
+        ] {
+            let (_, m) = send_cmd(method, params);
+            let _ = ws.send(m).await;
+        }
+
+        // Drain stale replayed console/exception events buffered from previous page on same tab
+        let drain_until = tokio::time::Instant::now() + Duration::from_millis(120);
+        loop {
+            let remain = drain_until.saturating_duration_since(tokio::time::Instant::now());
+            if remain.is_zero() {
+                break;
+            }
+            match timeout(remain, ws.next()).await {
+                Ok(Some(Ok(_))) => continue,
+                _ => break,
+            }
+        }
+        let mut doc_status: Option<u64> = None;
+
+        // 3. Navigate
+        let (_, m_nav) = send_cmd("Page.navigate", json!({ "url": url }));
+        ws.send(m_nav)
+            .await
+            .map_err(|e| format!("CDP navigate send failed: {e}"))?;
+
+        // 4. Listen for runtime/network events until wait_ms elapses
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+        loop {
+            let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remain.is_zero() {
+                break;
+            }
+            match timeout(remain, ws.next()).await {
+                Ok(Some(Ok(Message::Text(txt)))) => {
+                    let Ok(v) = serde_json::from_str::<Value>(&txt) else {
+                        continue;
+                    };
+                    let method = v.get("method").and_then(|x| x.as_str()).unwrap_or("");
+                    let params = v.get("params").unwrap_or(&Value::Null);
+                    match method {
+                        "Runtime.consoleAPICalled" => {
+                            if params.get("type").and_then(|x| x.as_str()) == Some("error") {
+                                let args_txt = params
+                                    .get("args")
+                                    .and_then(|a| a.as_array())
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|x| {
+                                                x.get("value")
+                                                    .map(|val| {
+                                                        val.as_str()
+                                                            .map(String::from)
+                                                            .unwrap_or_else(|| val.to_string())
+                                                    })
+                                                    .or_else(|| {
+                                                        x.get("description")
+                                                            .and_then(|d| d.as_str())
+                                                            .map(String::from)
+                                                    })
+                                            })
+                                            .collect::<Vec<_>>()
+                                            .join(" ")
+                                    })
+                                    .unwrap_or_default();
+                                if !args_txt.trim().is_empty() && console_errors.len() < 15 {
+                                    console_errors.push(truncate_chars(args_txt.trim(), 240));
+                                }
+                            }
+                        }
+                        "Runtime.exceptionThrown" => {
+                            let ed = params.get("exceptionDetails").unwrap_or(&Value::Null);
+                            let desc = ed
+                                .pointer("/exception/description")
+                                .or_else(|| ed.get("text"))
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("Uncaught JS exception");
+                            let line = ed.get("lineNumber").and_then(|x| x.as_u64()).unwrap_or(0);
+                            if page_exceptions.len() < 15 {
+                                page_exceptions.push(format!(
+                                    "L{}: {}",
+                                    line + 1,
+                                    truncate_chars(desc.trim(), 260)
+                                ));
+                            }
+                        }
+                        "Network.requestWillBeSent" => {
+                            if let (Some(rid), Some(rurl)) = (
+                                params.get("requestId").and_then(|x| x.as_str()),
+                                params.pointer("/request/url").and_then(|x| x.as_str()),
+                            ) {
+                                req_urls.insert(rid.to_string(), rurl.to_string());
+                            }
+                        }
+                        "Network.responseReceived" => {
+                            let rtype = params.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                            let status = params
+                                .pointer("/response/status")
+                                .and_then(|x| x.as_u64())
+                                .unwrap_or(0);
+                            let rurl = params
+                                .pointer("/response/url")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("");
+                            if rtype == "Document" && doc_status.is_none() {
+                                doc_status = Some(status);
+                            }
+                            if status >= 400
+                                && !rurl.ends_with("/favicon.ico")
+                                && failed_requests.len() < 15
+                            {
+                                failed_requests.push(format!("HTTP {status} [{rtype}] {rurl}"));
+                            }
+                        }
+                        "Network.loadingFailed" => {
+                            let canceled = params
+                                .get("canceled")
+                                .and_then(|x| x.as_bool())
+                                .unwrap_or(false);
+                            if !canceled {
+                                let rid = params.get("requestId").and_then(|x| x.as_str()).unwrap_or("");
+                                let rurl = req_urls.get(rid).map(|s| s.as_str()).unwrap_or("unknown");
+                                let err_txt = params
+                                    .get("errorText")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("loadingFailed");
+                                if !rurl.ends_with("/favicon.ico") && failed_requests.len() < 15 {
+                                    failed_requests.push(format!("NET_FAIL ({err_txt}) {rurl}"));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(Some(Ok(_))) => continue,
+                _ => break,
+            }
+        }
+
+        // 5. Deep DOM / CSS / Culprits / Contrast / A11y runtime probe
+        let (eval_id, m_eval) = send_cmd(
+            "Runtime.evaluate",
+            json!({ "expression": crate::ui_audit::DEEP_DOM_PROBE_JS, "returnByValue": true, "awaitPromise": true }),
+        );
+        let _ = ws.send(m_eval).await;
+
+        let mut metrics = json!({});
+        let _ = timeout(Duration::from_secs(10), async {
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                    if v.get("id").and_then(|x| x.as_u64()) == Some(eval_id) {
+                        if let Some(s) = v.pointer("/result/result/value").and_then(|x| x.as_str()) {
+                            metrics = serde_json::from_str(s).unwrap_or_else(|_| json!({}));
+                        }
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
+
+        // 6. Optional screenshot
+        let mut shot_path: Option<PathBuf> = None;
+        if take_shot {
+            let (shot_id, m_shot) = send_cmd("Page.captureScreenshot", json!({ "format": "png" }));
+            if ws.send(m_shot).await.is_ok() {
+                let mut shot_b64: Option<String> = None;
+                let _ = timeout(Duration::from_secs(12), async {
+                    while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                            if v.get("id").and_then(|x| x.as_u64()) == Some(shot_id) {
+                                shot_b64 = v
+                                    .pointer("/result/data")
+                                    .and_then(|x| x.as_str())
+                                    .map(String::from);
+                                break;
+                            }
+                        }
+                    }
+                })
+                .await;
+                if let Some(b64) = shot_b64 {
+                    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                        let dir = state_dir().join("screenshots");
+                        let _ = fs::create_dir_all(&dir);
+                        let p = dir.join(format!("ui_audit_{vp_label}_{}.png", Utc::now().format("%Y%m%d_%H%M%S")));
+                        if fs::write(&p, bytes).is_ok() {
+                            shot_path = Some(p);
+                        }
+                    }
+                }
+            }
+        }
+        let _ = ws.close(None).await;
+
+        // 7. Compute deterministic UI verdict
+        let (verdict, reasons) = classify_ui_audit(
+            doc_status,
+            &console_errors,
+            &page_exceptions,
+            &failed_requests,
+            &metrics,
+        );
+        let report_json = json!({
+            "verdict": verdict,
+            "viewport": format!("{vw}x{vh}"),
+            "preset": vp_label,
+            "dark_mode": dark_mode,
+            "http_status": doc_status,
+            "fail_reasons": reasons,
+            "console_errors": console_errors,
+            "page_exceptions": page_exceptions,
+            "failed_requests": failed_requests,
+            "dom_metrics": metrics,
+        });
+        let pretty = serde_json::to_string_pretty(&report_json).unwrap_or_else(|_| report_json.to_string());
+        let rep = format!(
+            "# Live Browser UI Audit (`{url}` | {vp_label} {vw}x{vh})\n**VERDICT: {verdict}**\n```json\n{pretty}\n```"
+        );
+        Ok((
+            rep,
+            verdict,
+            doc_status,
+            console_errors.len(),
+            page_exceptions.len(),
+            failed_requests.len(),
+            metrics,
+            shot_path,
+        ))
     }
 
     /// Render a local HTML file to a print-ready A4 PDF via native Chrome CDP `Page.printToPDF`.
@@ -919,6 +1460,87 @@ impl BrowserManager {
     }
 }
 
+pub fn classify_ui_audit(
+    doc_status: Option<u64>,
+    console_errors: &[String],
+    page_exceptions: &[String],
+    failed_requests: &[String],
+    metrics: &Value,
+) -> (&'static str, Vec<String>) {
+    let mut reasons: Vec<String> = Vec::new();
+    if let Some(st) = doc_status {
+        if st >= 400 {
+            reasons.push(format!("Main document HTTP {st}"));
+        }
+    }
+    if !page_exceptions.is_empty() {
+        reasons.push(format!("{} uncaught JS exception(s)", page_exceptions.len()));
+    }
+    if !console_errors.is_empty() {
+        reasons.push(format!("{} console.error message(s)", console_errors.len()));
+    }
+    if !failed_requests.is_empty() {
+        reasons.push(format!("{} failed network request(s)", failed_requests.len()));
+    }
+    let body_text_len = metrics
+        .get("body_text_len")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let visible_elements = metrics
+        .get("visible_elements")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let root_height = metrics
+        .get("root_height")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let broken_images = metrics
+        .get("broken_images")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let blocking_overlays = metrics
+        .get("blocking_overlays")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let oversized_svgs = metrics
+        .get("oversized_svgs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let overflow_x = metrics
+        .get("overflow_x")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    if body_text_len < 15 && visible_elements < 3 {
+        reasons.push("Page appears blank (no visible text or UI elements)".to_string());
+    }
+    if root_height < 80 {
+        reasons.push(format!("Collapsed body height ({root_height}px < 80px)"));
+    }
+    if broken_images > 0 {
+        reasons.push(format!("{broken_images} broken image(s) (naturalWidth=0)"));
+    }
+    if oversized_svgs > 0 {
+        reasons.push(format!(
+            "{oversized_svgs} oversized unstyled SVG(s) (>=250x250px) — likely missing CSS width/height rules"
+        ));
+    }
+    if overflow_x {
+        let sw = metrics.get("scroll_width").and_then(|v| v.as_u64()).unwrap_or(0);
+        let cw = metrics.get("client_width").and_then(|v| v.as_u64()).unwrap_or(0);
+        reasons.push(format!("Horizontal layout overflow ({sw}px > {cw}px)"));
+    }
+    if blocking_overlays > 0 {
+        reasons.push(format!("{blocking_overlays} opaque fixed full-screen overlay(s)"));
+    }
+
+    if reasons.is_empty() {
+        ("UI_PASS", reasons)
+    } else {
+        ("UI_FAIL", reasons)
+    }
+}
+
 fn path_to_file_url(path: &std::path::Path) -> String {
     let abs = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let raw = abs.display().to_string();
@@ -950,4 +1572,52 @@ fn resolve_element_selector(args: &Value) -> Result<String, String> {
         }
     }
     Err("Provide either 'index' (from snapshot_dom) or CSS 'selector'.".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_ui_audit_catches_blank_page_and_js_errors() {
+        let healthy = json!({
+            "body_text_len": 1200,
+            "visible_elements": 48,
+            "root_height": 1800,
+            "broken_images": 0,
+            "overflow_x": false,
+            "blocking_overlays": 0,
+        });
+        let (v_ok, r_ok) = classify_ui_audit(Some(200), &[], &[], &[], &healthy);
+        assert_eq!(v_ok, "UI_PASS");
+        assert!(r_ok.is_empty());
+
+        let blank = json!({ "body_text_len": 0, "visible_elements": 1, "root_height": 0 });
+        let (v_blank, r_blank) = classify_ui_audit(Some(200), &[], &[], &[], &blank);
+        assert_eq!(v_blank, "UI_FAIL");
+        assert!(r_blank.iter().any(|x| x.contains("blank")));
+
+        let exc = vec!["L42: TypeError: Cannot read properties of undefined".to_string()];
+        let (v_exc, r_exc) = classify_ui_audit(Some(200), &[], &exc, &[], &healthy);
+        assert_eq!(v_exc, "UI_FAIL");
+        assert!(r_exc.iter().any(|x| x.contains("exception")));
+
+        let net = vec!["HTTP 404 [Stylesheet] http://localhost:8090/app.css".to_string()];
+        let (v_net, _) = classify_ui_audit(Some(200), &[], &[], &net, &healthy);
+        assert_eq!(v_net, "UI_FAIL");
+
+        let unstyled_svg = json!({
+            "body_text_len": 2000,
+            "visible_elements": 80,
+            "root_height": 20000,
+            "oversized_svgs": 3,
+            "overflow_x": true,
+            "scroll_width": 1762,
+            "client_width": 1425,
+        });
+        let (v_svg, r_svg) = classify_ui_audit(Some(200), &[], &[], &[], &unstyled_svg);
+        assert_eq!(v_svg, "UI_FAIL");
+        assert!(r_svg.iter().any(|x| x.contains("oversized unstyled SVG")));
+        assert!(r_svg.iter().any(|x| x.contains("overflow")));
+    }
 }

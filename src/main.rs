@@ -32,6 +32,7 @@ mod storage;
 mod subagent;
 mod token_opt;
 mod tools;
+mod ui_audit;
 mod verifier;
 mod worktree;
 
