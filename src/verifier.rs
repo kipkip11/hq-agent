@@ -652,6 +652,11 @@ pub async fn exec_verify_project(args: &Value, cwd: &str) -> Result<String, Stri
                     if ok { "PASS" } else { "FAIL" },
                     output
                 ));
+                if !ok {
+                    if let Some(ctx) = crate::edit_engine::extract_error_context(&output, &root) {
+                        report.push_str(&ctx);
+                    }
+                }
                 if !ok && args.get("stop_on_fail").and_then(|v| v.as_bool()).unwrap_or(true) {
                     break;
                 }

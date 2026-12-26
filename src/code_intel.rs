@@ -1,4 +1,5 @@
 use crate::checkpoint;
+use crate::edit_engine;
 use crate::token_opt;
 use crate::tools::truncate_chars;
 use regex::Regex;
@@ -69,6 +70,7 @@ pub fn exec_multi_edit(args: &Value, cwd: &str) -> Result<String, String> {
     // Phase 1: load affected files into memory & validate all replacements sequentially
     let mut buffers: BTreeMap<PathBuf, String> = BTreeMap::new();
     let mut edit_counts: BTreeMap<PathBuf, usize> = BTreeMap::new();
+    let mut tier_notes: Vec<String> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
 
     for (idx, item) in edits.iter().enumerate() {
@@ -111,22 +113,23 @@ pub fn exec_multi_edit(args: &Value, cwd: &str) -> Result<String, String> {
         }
 
         if let Some(buf) = buffers.get_mut(&path) {
-            let matches = buf.matches(target).count();
-            if matches == 0 {
-                errors.push(format!(
-                    "Edit #{} ({}): target snippet not found",
-                    idx + 1,
-                    path.display()
-                ));
-                continue;
+            match edit_engine::apply_fuzzy_replace(buf, target, replacement, replace_all) {
+                Ok((updated, tier, count)) => {
+                    *buf = updated;
+                    *edit_counts.entry(path).or_insert(0) += count;
+                    if tier != "exact" {
+                        tier_notes.push(format!("#{} ({tier})", idx + 1));
+                    }
+                }
+                Err(reason) => {
+                    errors.push(format!(
+                        "Edit #{} ({}): {reason}",
+                        idx + 1,
+                        path.display()
+                    ));
+                    continue;
+                }
             }
-            let updated = if replace_all {
-                buf.replace(target, replacement)
-            } else {
-                buf.replacen(target, replacement, 1)
-            };
-            *buf = updated;
-            *edit_counts.entry(path).or_insert(0) += if replace_all { matches } else { 1 };
         }
     }
 
@@ -139,11 +142,17 @@ pub fn exec_multi_edit(args: &Value, cwd: &str) -> Result<String, String> {
     }
 
     // Phase 2: snapshot checkpoints & write all validated files
+    let tier_suffix = if tier_notes.is_empty() {
+        String::new()
+    } else {
+        format!(" [fuzzy tiers: {}]", tier_notes.join(", "))
+    };
     let mut summary = format!(
-        "Applied {} surgical edit(s) across {} file(s) atomically:\n",
+        "Applied {} surgical edit(s) across {} file(s) atomically{tier_suffix}:\n",
         edits.len(),
         buffers.len()
     );
+    let mut syntax_warnings: Vec<String> = Vec::new();
     for (path, content) in buffers {
         let cp_id = checkpoint::auto_snapshot_before_modify(&path, "auto:multi_edit");
         fs::write(&path, &content)
@@ -157,6 +166,14 @@ pub fn exec_multi_edit(args: &Value, cwd: &str) -> Result<String, String> {
             content.lines().count(),
             cp_note
         ));
+        if let Some(warn) = edit_engine::quick_syntax_check(&path) {
+            syntax_warnings.push(warn);
+        }
+    }
+    if !syntax_warnings.is_empty() {
+        summary.push('\n');
+        summary.push_str(&syntax_warnings.join("\n"));
+        summary.push('\n');
     }
     Ok(summary)
 }

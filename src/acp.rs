@@ -643,10 +643,11 @@ impl AcpServer {
         // protocol reminding them to call real tools first rather than chatting passively.
         if providers::is_compact_or_weak_model(&model_name) {
             dynamic_system.push_str(
-                "\n[Chế độ Tối ưu Đa-Model (Action-First Boost)]\n\
+                "\n[Chế độ Tối ưu Đa-Model (Action-First + Hashline Boost)]\n\
                 - Bước 1: Gọi ngay tool (`list_dir`, `search_files`, `read_file`, `run_command`) để kiểm tra sự thật trước khi trả lời.\n\
-                - Bước 2: Dùng đúng tên tham số trong schema (số nguyên hoặc chuỗi đều được hỗ trợ); không lặp lại lệnh lỗi.\n\
-                - Bước 3: Chỉ kết luận dựa trên kết quả thật từ tool, trả lời ngắn gọn, chính xác.\n",
+                - Bước 2: Khi sửa code có sẵn, ưu tiên `read_file(hashline=true)` rồi gọi `edit_file(path, start_ref='LINE#HASH', end_ref='LINE#HASH', replacement='...')` để tránh lỗi copy sai thụt lề.\n\
+                - Bước 3: Sau khi sửa, chạy kiểm tra (`verify_project` hoặc `run_command`) và đọc kỹ cảnh báo `SYNTAX_ERROR` / `SMART ERROR CONTEXT` nếu có.\n\
+                - Bước 4: Không lặp lại lệnh lỗi giống hệt; chỉ kết luận dựa trên kết quả thật từ tool.\n",
             );
         }
         if !auto_recall.trim().is_empty() {
@@ -775,7 +776,13 @@ impl AcpServer {
             // Apply Rolling Observation Masking + Cross-Provider History Sanitizer before sending to LLM
             // (cuts long-session tokens by ~50% AND guarantees zero wire errors / zero amnesia when
             // switching between OpenAI-compat/DeepSeek, Anthropic Claude, Gemini, or Ollama mid-session!)
-            let (masked_messages, _, _) = token_opt::apply_observation_masking(&messages, 4, 600);
+            let (keep_full, stub_chars) = if providers::is_compact_or_weak_model(&active_model) {
+                (2, 400)
+            } else {
+                (4, 600)
+            };
+            let (masked_messages, _, _) =
+                token_opt::apply_observation_masking(&messages, keep_full, stub_chars);
             let wire_messages = memory_engine::sanitize_history_for_provider(
                 &masked_messages,
                 &active_provider.kind,

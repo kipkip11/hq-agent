@@ -8,6 +8,7 @@ use crate::data_lab;
 use crate::design_studio;
 use crate::desktop;
 use crate::docs;
+use crate::edit_engine;
 use crate::mcp::McpManager;
 use crate::media;
 use crate::network_ops;
@@ -40,13 +41,14 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
     vec![
         LlmToolDef {
             name: "read_file".to_string(),
-            description: "Read text contents of a file with optional 1-indexed line range.".to_string(),
+            description: "Read text contents of a file with optional 1-indexed line range. Set hashline=true to prefix lines with 3-char anchor hashes (`42#K7M| <code>`) for stale-safe editing via edit_file(start_ref/end_ref).".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "File path (absolute or relative to workspace cwd)" },
                     "start_line": { "type": "integer", "description": "Optional 1-based start line" },
-                    "end_line": { "type": "integer", "description": "Optional 1-based end line (inclusive)" }
+                    "end_line": { "type": "integer", "description": "Optional 1-based end line (inclusive)" },
+                    "hashline": { "type": "boolean", "description": "Optional: prefix each line with deterministic anchor hash `line#HASH|` for reliable edit_file anchoring" }
                 },
                 "required": ["path"]
             }),
@@ -65,16 +67,18 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
         },
         LlmToolDef {
             name: "edit_file".to_string(),
-            description: "Perform an exact surgical text replacement inside an existing file (auto-creates backup checkpoint).".to_string(),
+            description: "Surgical edit inside an existing file (auto-creates backup checkpoint + instant syntax guard). Supports two modes: (1) 4-tier fuzzy search/replace using `target` (exact -> whitespace -> indent -> unique fuzzy), or (2) stale-safe Hashline anchor mode using `start_ref` (+ optional `end_ref`) copied from `read_file(hashline=true)`.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Path to file to edit" },
-                    "target": { "type": "string", "description": "Exact existing text to replace" },
+                    "target": { "type": "string", "description": "Existing text to replace (exact, whitespace/indent tolerant, or unique fuzzy). Omit when using start_ref." },
                     "replacement": { "type": "string", "description": "Replacement text" },
-                    "replace_all": { "type": "boolean", "description": "Replace all occurrences (default false)" }
+                    "replace_all": { "type": "boolean", "description": "Replace all occurrences (default false)" },
+                    "start_ref": { "type": "string", "description": "Optional Hashline start anchor (e.g. '42#K7M') from read_file(hashline=true)" },
+                    "end_ref": { "type": "string", "description": "Optional Hashline inclusive end anchor (e.g. '45#P2Q'); defaults to start_ref line" }
                 },
-                "required": ["path", "target", "replacement"]
+                "required": ["path", "replacement"]
             }),
         },
         LlmToolDef {
@@ -990,9 +994,21 @@ fn exec_read_file(args: &Value, cwd: &str) -> Result<String, String> {
     }
     let s_idx = (start - 1).min(total);
     let e_idx = end.min(total);
-    let mut out = format!("File: {} (lines {}-{} of {})\n", path.display(), start, e_idx, total);
-    for (idx, line) in lines[s_idx..e_idx].iter().enumerate() {
-        out.push_str(&format!("{:>5}: {}\n", s_idx + idx + 1, line));
+    let hashline = arg_bool(args, &["hashline", "hash_lines", "anchors"]).unwrap_or(false);
+    let mut out = format!(
+        "File: {} (lines {}-{} of {}{})\n",
+        path.display(),
+        start,
+        e_idx,
+        total,
+        if hashline { ", hashline mode" } else { "" }
+    );
+    if hashline {
+        out.push_str(&edit_engine::format_with_hashlines(&lines[s_idx..e_idx], s_idx + 1));
+    } else {
+        for (idx, line) in lines[s_idx..e_idx].iter().enumerate() {
+            out.push_str(&format!("{:>5}: {}\n", s_idx + idx + 1, line));
+        }
     }
     Ok(out)
 }
@@ -1023,39 +1039,43 @@ fn exec_write_file(args: &Value, cwd: &str) -> Result<String, String> {
 fn exec_edit_file(args: &Value, cwd: &str) -> Result<String, String> {
     let raw_path = arg_str(args, &["path", "file_path", "file"])
         .ok_or("Missing 'path'")?;
-    let target = arg_str(args, &["target", "old_text", "old_str", "search"])
-        .ok_or("Missing 'target'")?;
     let replacement = arg_str(args, &["replacement", "new_text", "new_str", "replace"])
         .ok_or("Missing 'replacement'")?;
-    let replace_all = arg_bool(args, &["replace_all", "all"]).unwrap_or(false);
+    let start_ref = arg_str(args, &["start_ref", "start_anchor"])
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let end_ref = arg_str(args, &["end_ref", "end_anchor"])
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
-    if target.is_empty() {
-        return Err("'target' must not be empty".to_string());
-    }
     let path = resolve_path(cwd, raw_path);
     let original = fs::read_to_string(&path)
         .map_err(|e| format!("Cannot read '{}': {e}", path.display()))?;
-    let count = original.matches(target).count();
-    if count == 0 {
-        return Err(format!("Target text not found in '{}'", path.display()));
-    }
-    let updated = if replace_all {
-        original.replace(target, replacement)
+
+    let (updated, mode_label, count) = if let Some(sref) = start_ref {
+        let out = edit_engine::apply_hashline_edit(&original, sref, end_ref, replacement)?;
+        (out, "hashline", 1usize)
     } else {
-        original.replacen(target, replacement, 1)
+        let target = arg_str(args, &["target", "old_text", "old_str", "search"])
+            .ok_or("Missing 'target' (or provide 'start_ref' from read_file(hashline=true))")?;
+        let replace_all = arg_bool(args, &["replace_all", "all"]).unwrap_or(false);
+        edit_engine::apply_fuzzy_replace(&original, target, replacement, replace_all)?
     };
+
     let cp_id = checkpoint::auto_snapshot_before_modify(&path, "auto:edit_file");
     fs::write(&path, &updated).map_err(|e| format!("Failed saving '{}': {e}", path.display()))?;
     let cp_note = cp_id
         .map(|id| format!(" (backup checkpoint: {id})"))
         .unwrap_or_default();
-    Ok(format!(
-        "Edited {} (replaced {} of {} match(es)){}",
-        path.display(),
-        if replace_all { count } else { 1 },
-        count,
-        cp_note
-    ))
+    let mut msg = format!(
+        "Edited {} via {mode_label} ({count} replacement(s)){cp_note}",
+        path.display()
+    );
+    if let Some(warn) = edit_engine::quick_syntax_check(&path) {
+        msg.push('\n');
+        msg.push_str(&warn);
+    }
+    Ok(msg)
 }
 
 fn exec_list_dir(args: &Value, cwd: &str) -> Result<String, String> {
@@ -1261,6 +1281,12 @@ async fn exec_run_command(args: &Value, cwd: &str) -> Result<String, String> {
         report.push_str(&stderr);
         if !stderr.ends_with('\n') {
             report.push('\n');
+        }
+    }
+    if code != 0 {
+        let combined = format!("{stdout}\n{stderr}");
+        if let Some(ctx) = edit_engine::extract_error_context(&combined, &eff_cwd) {
+            report.push_str(&ctx);
         }
     }
     Ok(token_opt::compress_cli_output(&report, 14_000))

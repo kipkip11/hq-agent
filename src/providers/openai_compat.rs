@@ -323,7 +323,8 @@ pub async fn stream_chat(
                         .get("arguments")
                         .and_then(|v| v.as_str())
                         .unwrap_or("{}");
-                    let args = serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
+                    let args = crate::providers::parse_json_lenient(args_str)
+                        .unwrap_or_else(|| json!({}));
                     if !name.is_empty() {
                         out.tool_calls.push(LlmToolCall { id, name, arguments: args });
                     }
@@ -388,7 +389,8 @@ pub async fn stream_chat(
                                                 let func = tc.get("function").unwrap_or(&Value::Null);
                                                 let name = func.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
                                                 let args_str = func.get("arguments").and_then(|v| v.as_str()).unwrap_or("{}");
-                                                let args = serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
+                                                let args = crate::providers::parse_json_lenient(args_str)
+                                                    .unwrap_or_else(|| json!({}));
                                                 if !name.is_empty() {
                                                     out.tool_calls.push(LlmToolCall { id, name, arguments: args });
                                                 }
@@ -512,7 +514,8 @@ pub async fn stream_chat(
         let args = if pt.args_buf.trim().is_empty() {
             json!({})
         } else {
-            serde_json::from_str::<Value>(&pt.args_buf).unwrap_or_else(|_| json!({ "raw": pt.args_buf }))
+            crate::providers::parse_json_lenient(&pt.args_buf)
+                .unwrap_or_else(|| json!({ "raw": pt.args_buf }))
         };
         result.tool_calls.push(LlmToolCall {
             id,
@@ -547,7 +550,7 @@ pub async fn stream_chat(
                                     let func = tc.get("function").unwrap_or(&Value::Null);
                                     let name = func.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
                                     let args_val = match func.get("arguments") {
-                                        Some(Value::String(s)) => serde_json::from_str(s).unwrap_or_else(|_| json!({})),
+                                        Some(Value::String(s)) => crate::providers::parse_json_lenient(s).unwrap_or_else(|| json!({})),
                                         Some(other) => other.clone(),
                                         None => json!({}),
                                     };

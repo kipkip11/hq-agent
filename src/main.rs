@@ -10,6 +10,7 @@ mod data_lab;
 mod design_studio;
 mod desktop;
 mod docs;
+mod edit_engine;
 mod mcp;
 mod media;
 mod memory_engine;

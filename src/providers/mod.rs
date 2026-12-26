@@ -168,6 +168,168 @@ pub fn sanitize_gemini_schema(val: &Value) -> Value {
     }
 }
 
+/// Lenient JSON repair for weak/small/local LLMs that emit slightly malformed tool call JSON:
+/// - Strips `// ...` line comments outside string literals
+/// - Converts single-quoted JSON tokens (`'key': 'val'`) when strict parse fails
+/// - Removes trailing commas before `}` or `]`
+/// - Closes unclosed `{` or `[` brackets/braces at EOF
+pub fn repair_json_lenient(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "{}".to_string();
+    }
+    if serde_json::from_str::<Value>(trimmed).is_ok() {
+        return trimmed.to_string();
+    }
+
+    // Pass 1: strip // line comments outside strings & optionally normalize single-quoted strings
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut pass1 = String::with_capacity(trimmed.len() + 8);
+    let mut i = 0;
+    let mut in_dq = false;
+    let mut in_sq = false;
+    let mut escaped = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_dq {
+            pass1.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_sq {
+            if escaped {
+                if c == '\'' {
+                    pass1.push('\'');
+                } else {
+                    pass1.push('\\');
+                    pass1.push(c);
+                }
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '\'' {
+                pass1.push('"');
+                in_sq = false;
+            } else if c == '"' {
+                pass1.push('\\');
+                pass1.push('"');
+            } else {
+                pass1.push(c);
+            }
+            i += 1;
+            continue;
+        }
+        // Outside strings
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '"' {
+            in_dq = true;
+            pass1.push(c);
+        } else if c == '\'' {
+            in_sq = true;
+            pass1.push('"');
+        } else {
+            pass1.push(c);
+        }
+        i += 1;
+    }
+    if in_dq || in_sq {
+        pass1.push('"');
+    }
+
+    // Pass 2: remove trailing commas before `}` or `]` outside strings
+    let p2_chars: Vec<char> = pass1.chars().collect();
+    let mut pass2 = String::with_capacity(pass1.len() + 4);
+    let mut in_str = false;
+    let mut esc = false;
+    let mut j = 0;
+    while j < p2_chars.len() {
+        let c = p2_chars[j];
+        if in_str {
+            pass2.push(c);
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            j += 1;
+            continue;
+        }
+        if c == '"' {
+            in_str = true;
+            pass2.push(c);
+            j += 1;
+            continue;
+        }
+        if c == ',' {
+            let mut k = j + 1;
+            while k < p2_chars.len() && p2_chars[k].is_whitespace() {
+                k += 1;
+            }
+            if k < p2_chars.len() && (p2_chars[k] == '}' || p2_chars[k] == ']') {
+                j += 1;
+                continue;
+            }
+        }
+        pass2.push(c);
+        j += 1;
+    }
+
+    // Pass 3: close unbalanced braces/brackets
+    let mut stack: Vec<char> = Vec::new();
+    in_str = false;
+    esc = false;
+    for c in pass2.chars() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => in_str = true,
+            '{' => stack.push('}'),
+            '[' => stack.push(']'),
+            '}' | ']' => {
+                if stack.last() == Some(&c) {
+                    stack.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+    while let Some(close) = stack.pop() {
+        pass2.push(close);
+    }
+    pass2
+}
+
+pub fn parse_json_lenient(raw: &str) -> Option<Value> {
+    let trimmed = raw.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        return Some(v);
+    }
+    let repaired = repair_json_lenient(trimmed);
+    serde_json::from_str::<Value>(&repaired).ok()
+}
+
 /// Universal Text-Embedded Tool Call Parser for open-source / local / reasoning / proxy LLMs
 /// that emit tool calls inside text instead of structured `delta.tool_calls`:
 /// - `<tool_call>{"name": "list_dir", "arguments": {"path": "."}}</tool_call>`
@@ -204,7 +366,7 @@ pub fn extract_text_tool_calls(
             .cloned()
             .map(|a| {
                 if let Some(s) = a.as_str() {
-                    serde_json::from_str::<Value>(s).unwrap_or_else(|_| serde_json::json!({}))
+                    parse_json_lenient(s).unwrap_or_else(|| serde_json::json!({}))
                 } else {
                     a
                 }
@@ -218,12 +380,12 @@ pub fn extract_text_tool_calls(
     };
 
     let parse_obj = |raw_json: &str, allowed: &std::collections::HashSet<&str>| -> Option<LlmToolCall> {
-        let v: Value = serde_json::from_str(raw_json.trim()).ok()?;
+        let v: Value = parse_json_lenient(raw_json)?;
         parse_value_obj(&v, allowed)
     };
 
     let parse_obj_or_array = |raw_json: &str, allowed: &std::collections::HashSet<&str>| -> Vec<LlmToolCall> {
-        let Ok(v) = serde_json::from_str::<Value>(raw_json.trim()) else {
+        let Some(v) = parse_json_lenient(raw_json) else {
             return Vec::new();
         };
         if let Some(arr) = v.as_array() {
@@ -268,6 +430,20 @@ pub fn extract_text_tool_calls(
         }
     }
 
+    // Pattern 1b: Unclosed <tool_call> / <sg_tool_calls> / <tool_calls> at EOF (common on small LLMs)
+    if calls.is_empty() {
+        if let Ok(re) = regex::Regex::new(r"(?s)<(?:sg_)?tool_calls?>\s*(.+)$") {
+            if let Some(cap) = re.captures(&cleaned) {
+                let batch = parse_obj_or_array(&cap[1], &allowed);
+                if !batch.is_empty() {
+                    let full = cap[0].to_string();
+                    calls.extend(batch);
+                    cleaned = cleaned.replace(&full, "");
+                }
+            }
+        }
+    }
+
     // Pattern 2: <function=NAME> { ... } </function>
     if calls.is_empty() {
         if let Ok(re) = regex::Regex::new(r"(?s)<function=([A-Za-z0-9_.-]+)>\s*(.*?)\s*</function>") {
@@ -275,8 +451,8 @@ pub fn extract_text_tool_calls(
             for cap in re.captures_iter(&cleaned) {
                 let name = cap[1].trim();
                 if allowed.contains(name) {
-                    let args = serde_json::from_str::<Value>(cap[2].trim())
-                        .unwrap_or_else(|_| serde_json::json!({}));
+                    let args = parse_json_lenient(&cap[2])
+                        .unwrap_or_else(|| serde_json::json!({}));
                     calls.push(LlmToolCall {
                         id: format!("txtcall_{}", uuid::Uuid::new_v4().simple()),
                         name: name.to_string(),
@@ -308,4 +484,44 @@ pub fn extract_text_tool_calls(
     }
 
     (cleaned.trim().to_string(), calls)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repair_json_lenient_fixes_common_weak_llm_mistakes() {
+        // Trailing comma + // comment + single quotes
+        let messy = "{\n  // comment\n  'path': 'app.py',\n  'start_line': 10,\n}";
+        let v = parse_json_lenient(messy).expect("should parse repaired JSON");
+        assert_eq!(v["path"], "app.py");
+        assert_eq!(v["start_line"], 10);
+
+        // Missing closing brace
+        let truncated = r#"{"name": "read_file", "arguments": {"path": "README.md""#;
+        let v2 = parse_json_lenient(truncated).expect("should close braces");
+        assert_eq!(v2["name"], "read_file");
+        assert_eq!(v2["arguments"]["path"], "README.md");
+
+        // Preserves URLs containing // inside strings
+        let url_json = r#"{"url": "https://example.com/a//b",}"#;
+        let v3 = parse_json_lenient(url_json).expect("should preserve // inside string");
+        assert_eq!(v3["url"], "https://example.com/a//b");
+    }
+
+    #[test]
+    fn extract_text_tool_calls_handles_unclosed_and_trailing_comma() {
+        let allowed = vec![LlmToolDef {
+            name: "read_file".to_string(),
+            description: String::new(),
+            parameters: serde_json::json!({}),
+        }];
+        let raw = "Đang đọc file...\n<tool_call>{\"name\": \"read_file\", \"arguments\": {\"path\": \"main.py\",}";
+        let (cleaned, calls) = extract_text_tool_calls(raw, &allowed);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[0].arguments["path"], "main.py");
+        assert!(!cleaned.contains("<tool_call>"));
+    }
 }
