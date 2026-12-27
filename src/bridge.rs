@@ -2,6 +2,7 @@ use crate::browser::BrowserManager;
 use crate::config::{BridgeConfig, HqAgentConfig};
 use crate::mcp::McpManager;
 use crate::process_mgr::ProcessManager;
+use crate::security::validate_outbound_url_strict;
 use crate::storage::Storage;
 use crate::subagent;
 use crate::tools::truncate_chars;
@@ -52,6 +53,8 @@ pub async fn send_discord_webhook(
     if url.is_empty() {
         return Err("Discord webhook URL is not configured.".to_string());
     }
+    // SSRF guard: webhook_url comes from tool arguments (LLM-controlled).
+    validate_outbound_url_strict(url)?;
     let resp = http
         .post(url)
         .json(&json!({
@@ -78,6 +81,8 @@ pub async fn send_custom_webhook(
     if url.is_empty() {
         return Err("Custom webhook URL is not configured.".to_string());
     }
+    // SSRF guard: webhook_url comes from tool arguments (LLM-controlled).
+    validate_outbound_url_strict(url)?;
     let resp = http
         .post(url)
         .json(&payload)

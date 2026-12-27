@@ -245,6 +245,107 @@ pub fn validate_safe_url(raw_url: &str, allow_file: bool) -> Result<(), String> 
     Ok(())
 }
 
+/// Extract the host portion of an http(s) URL without pulling extra crates.
+fn extract_url_host(raw_url: &str) -> Option<String> {
+    let after_scheme = raw_url.trim().split_once("://")?.1;
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let host_port = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    if let Some(rest) = host_port.strip_prefix('[') {
+        return rest.split(']').next().map(|s| s.to_string());
+    }
+    Some(host_port.split(':').next().unwrap_or("").to_string())
+}
+
+/// Lenient IPv4 parser accepting decimal / octal / hex / single-integer forms
+/// (e.g. `2130706433`, `0x7f.1`, `0177.0.0.1`) commonly used to bypass naive
+/// SSRF filters.
+fn parse_ipv4_lenient(host: &str) -> Option<u32> {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut vals: Vec<u32> = Vec::with_capacity(parts.len());
+    for p in &parts {
+        if p.is_empty() {
+            return None;
+        }
+        let v = if let Some(hex) = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
+            u32::from_str_radix(hex, 16).ok()?
+        } else if p.len() > 1 && p.starts_with('0') {
+            u32::from_str_radix(&p[1..], 8).ok()?
+        } else {
+            p.parse::<u32>().ok()?
+        };
+        vals.push(v);
+    }
+    Some(match vals.len() {
+        1 => vals[0],
+        2 => (vals[0] << 24) | vals[1],
+        3 => (vals[0] << 24) | (vals[1] << 16) | vals[2],
+        _ => (vals[0] << 24) | (vals[1] << 16) | (vals[2] << 8) | vals[3],
+    })
+}
+
+/// Strict outbound-URL validation for URLs that can be influenced by tool
+/// arguments (i.e. LLM/prompt-injection controlled). Blocks loopback, private,
+/// link-local and obfuscated IP targets in addition to the checks already done
+/// by `validate_safe_url`.
+pub fn validate_outbound_url_strict(raw_url: &str) -> Result<(), String> {
+    validate_safe_url(raw_url, false)?;
+    let host = extract_url_host(raw_url).unwrap_or_default().to_lowercase();
+    if host.is_empty() {
+        return Err(format!("URL has no host: '{raw_url}'."));
+    }
+    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".internal") || host == "metadata" {
+        return Err(format!("Blocked internal-host SSRF target: '{raw_url}'."));
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        let blocked = match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+                    || v4.octets()[0] == 0
+            }
+            std::net::IpAddr::V6(v6) => {
+                let seg = v6.segments();
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (seg[0] & 0xfe00) == 0xfc00
+                    || (seg[0] & 0xffc0) == 0xfe80
+                    || v6.to_ipv4_mapped()
+                        .map(|v| v.is_loopback() || v.is_private() || v.is_link_local())
+                        .unwrap_or(false)
+            }
+        };
+        if blocked {
+            return Err(format!("Blocked private/loopback SSRF target: '{raw_url}'."));
+        }
+        return Ok(());
+    }
+    if let Some(v) = parse_ipv4_lenient(&host) {
+        let oct = [(v >> 24) & 0xff, (v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff];
+        let blocked = oct[0] == 127
+            || oct[0] == 10
+            || oct[0] == 0
+            || (oct[0] == 192 && oct[1] == 168)
+            || (oct[0] == 172 && (16..=31).contains(&oct[1]))
+            || (oct[0] == 169 && oct[1] == 254)
+            || v == 0;
+        if blocked {
+            return Err(format!(
+                "Blocked obfuscated private/loopback SSRF target: '{raw_url}'."
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,5 +383,23 @@ mod tests {
         assert!(validate_safe_url("file:///etc/passwd", false).is_err());
         assert!(validate_safe_url("http://169.254.169.254/latest/meta-data/", false).is_err());
         assert!(validate_safe_url("http://metadata.google.internal/computeMetadata/v1/", false).is_err());
+    }
+
+    #[test]
+    fn strict_outbound_url_blocks_private_and_obfuscated_targets() {
+        assert!(validate_outbound_url_strict("https://discord.com/api/webhooks/1/x").is_ok());
+        assert!(validate_outbound_url_strict("https://hooks.slack.com/services/T/B/X").is_ok());
+        assert!(validate_outbound_url_strict("http://127.0.0.1:9999/hook").is_err());
+        assert!(validate_outbound_url_strict("http://localhost:8080/x").is_err());
+        assert!(validate_outbound_url_strict("http://10.0.0.5/x").is_err());
+        assert!(validate_outbound_url_strict("http://192.168.1.1/x").is_err());
+        assert!(validate_outbound_url_strict("http://172.16.0.1/x").is_err());
+        assert!(validate_outbound_url_strict("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(validate_outbound_url_strict("http://[::1]:8080/x").is_err());
+        assert!(validate_outbound_url_strict("http://2130706433/x").is_err());
+        assert!(validate_outbound_url_strict("http://0x7f.0.0.1/x").is_err());
+        assert!(validate_outbound_url_strict("http://0177.0.0.1/x").is_err());
+        assert!(validate_outbound_url_strict("http://foo.internal/x").is_err());
+        assert!(validate_outbound_url_strict("file:///etc/passwd").is_err());
     }
 }
