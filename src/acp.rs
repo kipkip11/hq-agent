@@ -1023,6 +1023,22 @@ impl AcpServer {
             total_usage.total_tokens += turn.usage.total_tokens;
 
             if turn.usage.total_tokens > 0 {
+                let _ = crate::aios::record_usage(
+                    &self.storage,
+                    "default",
+                    session_id,
+                    session_id,
+                    "assistant",
+                    &active_provider.id,
+                    &active_model,
+                    turn.usage.input_tokens,
+                    turn.usage.output_tokens,
+                    None,
+                    None,
+                    0,
+                    0,
+                    "ok",
+                );
                 self.send_session_update(
                     session_id,
                     json!({

@@ -1,4 +1,5 @@
 mod acp;
+mod aios;
 mod analyzer;
 mod autonomy;
 mod bridge;
@@ -94,6 +95,20 @@ async fn main() {
             })
         );
         return;
+    }
+
+    if args.iter().any(|a| a == "--aios") {
+        skills::ensure_builtin_master_skills();
+        let db = config::db_path();
+        let storage = match Storage::open(&db) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("hq-agent failed opening sqlite db at {}: {e}", db.display());
+                std::process::exit(1);
+            }
+        };
+        let code = aios::run_cli(&args, &storage);
+        std::process::exit(code);
     }
 
     if args.iter().any(|a| a == "--list-models") {
@@ -419,8 +434,21 @@ mod tests {
             .expect("repomap");
         assert!(rm.contains("RepoMap"));
 
-        // 4. Builtin tool count is 34 (11 Core Always-On + 23 On-Demand across Toolsets incl. design_studio, office_studio, verify_project, network_ops)
-        assert_eq!(tools::builtin_tool_defs().len(), 34);
+        // 4. Builtin tool count is 35 (11 Core Always-On + 24 On-Demand across Toolsets incl. aios_control, design_studio, office_studio, verify_project, network_ops)
+        assert_eq!(tools::builtin_tool_defs().len(), 35);
+        assert!(skills::find_skill("hq-aios-pro").is_some());
+        for s in [
+            "restate-task",
+            "analyze-feature",
+            "implement-task",
+            "flutter-implement",
+            "flutter-test",
+            "root-cause-analysis",
+            "verify-completion",
+            "create-skill",
+        ] {
+            assert!(skills::find_skill(s).is_some(), "missing AI-OS PRO skill: {s}");
+        }
         assert!(skills::find_skill("hq-web-design-pro").is_some());
         assert!(skills::find_skill("hq-mobile-app-design").is_some());
         assert!(skills::find_skill("hq-graphic-brand-studio").is_some());

@@ -212,9 +212,18 @@ impl Storage {
                 body
             );",
         );
+        crate::aios::init_aios_schema(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    pub(crate) fn with_conn<F, R>(&self, f: F) -> Result<R, String>
+    where
+        F: FnOnce(&Connection) -> Result<R, String>,
+    {
+        let conn = self.conn.lock().map_err(|e| format!("db lock: {e}"))?;
+        f(&conn)
     }
 
     pub fn upsert_session(

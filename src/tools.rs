@@ -438,6 +438,53 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
             }),
         },
         LlmToolDef {
+            name: "aios_control".to_string(),
+            description: "AI-OS PRO Orchestration Engine (pure Rust, zero extra LLM calls): formal Task State Machine, Event Bus (idempotent + DLQ), SHA-256 Evidence Store, strict QC Gate (PASS/FAIL/PARTIAL/BLOCKED), untracked-file-aware Git scope check, Token Usage Report (JSON/CSV) & Budget Gate, Error Log, controlled Skill Proposal lifecycle (draft->testing->approved), and SQLite backup/verify.".to_string(),
+            parameters: {
+                let mut props = serde_json::Map::new();
+                props.insert("action".into(), json!({
+                    "type": "string",
+                    "enum": [
+                        "doctor", "health", "roles",
+                        "create_task", "list_tasks", "get_task", "transition_task", "recover_tasks",
+                        "emit_event", "list_events", "list_dlq",
+                        "record_evidence", "list_evidence", "scope_check",
+                        "qc_evaluate", "qc_show",
+                        "usage_report", "budget_check",
+                        "log_error", "list_errors",
+                        "propose_skill", "list_proposals", "test_proposal", "approve_proposal",
+                        "backup_create", "backup_verify"
+                    ]
+                }));
+                for k in [
+                    "task_id", "project_id", "title", "description", "priority", "to_state",
+                    "actor", "reason", "idempotency_key", "event_type", "criterion_id",
+                    "tool_name", "status", "log_path", "summary", "cwd", "format",
+                    "category", "symptom", "root_cause", "evidence_ref", "resolution",
+                    "regression_test", "skill_name", "version", "from_error_id", "content",
+                    "proposal_id", "path",
+                ] {
+                    props.insert(k.into(), json!({"type": "string"}));
+                }
+                for k in ["max_calls", "max_input_tokens", "max_output_tokens", "exit_code", "days"] {
+                    props.insert(k.into(), json!({"type": "integer"}));
+                }
+                for k in ["check_scope", "confirm", "dry_run", "json"] {
+                    props.insert(k.into(), json!({"type": "boolean"}));
+                }
+                for k in ["allowed_write_paths", "forbidden_paths"] {
+                    props.insert(k.into(), json!({"type": "array", "items": {"type": "string"}}));
+                }
+                props.insert("acceptance_criteria".into(), json!({"type": "array", "items": {"type": "object"}}));
+                props.insert("payload".into(), json!({"type": "object"}));
+                json!({
+                    "type": "object",
+                    "properties": props,
+                    "required": ["action"]
+                })
+            },
+        },
+        LlmToolDef {
             name: "task_planner".to_string(),
             description: "Structured persistent multi-step Task Planner (OpenManus PlanningFlow) stored in SQLite: create_plan, update_step, get_plan, list_plans, complete_plan, delete_plan.".to_string(),
             parameters: json!({
@@ -790,6 +837,10 @@ pub fn tool_display_title(tool_name: &str, args: &Value) -> String {
             let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("profile");
             format!("Data Lab: {act}")
         }
+        "aios_control" => {
+            let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("doctor");
+            format!("AI-OS PRO: {act}")
+        }
         "task_planner" => {
             let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
             format!("Plan: {act}")
@@ -926,6 +977,7 @@ pub async fn execute_tool(
         "report_generator" => reports::exec_report_generator(args, cwd, http, browser).await,
         "office_studio" => office_cli::exec_office_studio(args, cwd, http, browser).await,
         "data_analyzer" => data_lab::exec_data_analyzer(args, cwd).await,
+        "aios_control" => crate::aios::exec_aios_control(args, cwd, storage),
         "task_planner" => planner::exec_task_planner(args, storage),
         "schedule_task" => scheduler::exec_schedule_task(args, cwd, storage),
         "delegate_task" => Box::pin(subagent::run_subagent_task(args, cwd, storage, http, mcp, procs, browser)).await,

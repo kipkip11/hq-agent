@@ -90,11 +90,13 @@ pub const TOOL_GROUPS: &[ToolGroupSpec] = &[
     },
     ToolGroupSpec {
         id: "automation",
-        summary: "Persistent SQLite multi-step Task Planner, Cron Scheduler (24/7 jobs), & isolated Subagent delegation",
-        tools: &["task_planner", "schedule_task", "delegate_task"],
+        summary: "AI-OS PRO Orchestrator (Task State Machine, Event/DLQ, SHA-256 Evidence, QC Gate, Budget/Usage Reports, Error Log, Skill Proposals, Backup/Verify), Persistent SQLite Task Planner, Cron Scheduler (24/7 jobs), & 6-Role Subagent delegation",
+        tools: &["aios_control", "task_planner", "schedule_task", "delegate_task"],
         keywords: &[
             "kế hoạch", "plan", "planner", "cron", "lịch", "định kỳ", "schedule", "subagent",
-            "delegate", "chia việc", "song song", "hẹn giờ",
+            "delegate", "chia việc", "song song", "hẹn giờ", "ai-os", "aios", "qc gate", "evidence",
+            "bằng chứng", "ngân sách", "budget", "proposal", "nghiệm thu", "state machine", "dlq",
+            "backup", "dead letter", "usage report", "báo cáo token",
         ],
     },
     ToolGroupSpec {
