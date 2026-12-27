@@ -188,7 +188,7 @@ fn default_mcp_transport() -> String {
     "stdio".to_string()
 }
 fn default_max_turns() -> usize {
-    40
+    80
 }
 fn default_temperature() -> Option<f32> {
     Some(0.2)

@@ -784,7 +784,7 @@ impl AcpServer {
         let mut ran_verification = false;
         let mut verification_nudged = false;
         let mut repetition_nudged = false;
-        let mut empty_retried = false;
+        let mut empty_retries_in_streak: usize = 0;
         let mut autonomy_nudges: usize = 0;
         let mut plan_nudges: usize = 0;
         let mut hit_tier3_block = false;
@@ -1065,20 +1065,26 @@ impl AcpServer {
 
             if !turn.text.trim().is_empty() {
                 last_assistant_reply = turn.text.clone();
+                empty_retries_in_streak = 0;
             }
 
             if turn.tool_calls.is_empty() {
-                // v5.5 Empty-Response Recovery Guard:
+                // v5.5/v6.6 Empty-Response Recovery Guard:
                 // Some reasoning/proxy models occasionally emit only `reasoning_content` and finish
-                // with empty text + 0 tool_calls. Never return a silent blank reply — retry once!
+                // with empty text + 0 tool_calls. Retry up to 2 times per streak (reset on tool progress).
                 if turn.text.trim().is_empty()
-                    && !empty_retried
+                    && empty_retries_in_streak < 2
                     && _step + 1 < max_turns
                 {
-                    empty_retried = true;
+                    empty_retries_in_streak += 1;
+                    let nudge_text = if empty_retries_in_streak == 1 {
+                        "[Empty-Response Recovery] Phản hồi vừa rồi bị rỗng (chưa có văn bản và chưa có tool call). Hãy thực thi ngay bằng công cụ phù hợp (`list_dir`, `search_files`, `read_file`, `run_command`) hoặc trả lời rõ ràng cho người dùng."
+                    } else {
+                        "[Empty-Response Recovery 2/2] Phản hồi vẫn rỗng. KHÔNG suy nghĩ im lặng nữa — hãy xuất thẳng văn bản kết quả hoặc 1 tool call cụ thể ngay lập tức."
+                    };
                     messages.push(LlmMessage {
                         role: "user".to_string(),
-                        content: "[Empty-Response Recovery] Phản hồi vừa rồi bị rỗng (chưa có văn bản và chưa có tool call). Hãy thực thi ngay bằng công cụ phù hợp (`list_dir`, `search_files`, `read_file`, `run_command`) hoặc trả lời rõ ràng cho người dùng.".to_string(),
+                        content: nudge_text.to_string(),
                         images: Vec::new(),
                         tool_calls: Vec::new(),
                         tool_call_id: None,
@@ -1087,10 +1093,10 @@ impl AcpServer {
                     continue;
                 }
 
-                // v6.0 Logic-Driven Autonomy & Action-First Guard:
+                // v6.0/v6.6 Logic-Driven Autonomy & Action-First Guard:
                 // Catches both (a) 0 tools called + passive refusal AND (b) mid-run unnecessary
                 // "should I proceed / A or B?" questions (skipped when Tier 3 blocked or secret needed).
-                if autonomy_nudges < cfg.autonomy.max_autonomy_nudges.clamp(0, 4)
+                if autonomy_nudges < cfg.autonomy.max_autonomy_nudges.clamp(0, 6)
                     && _step + 1 < max_turns
                 {
                     if let Some(kind) = autonomy::needs_autonomy_nudge(
@@ -1262,6 +1268,7 @@ impl AcpServer {
                 return Ok(("end_turn".to_string(), total_usage));
             }
 
+            empty_retries_in_streak = 0;
             let mut plugins_mutated = false;
             let mut toolsets_mutated = false;
             let mut pending_vision_images = Vec::new();
@@ -1559,7 +1566,58 @@ impl AcpServer {
                         if is_verification_tool_call(&tc.name, &tc.arguments) {
                             ran_verification = true;
                         }
-                        let _ = loop_detector.record(&tc.name, &tc.arguments, false);
+                        if tc.name == "run_command" {
+                            let stripped = tool_output
+                                .replace("--- STDOUT ---", "")
+                                .replace("--- STDERR ---", "")
+                                .trim()
+                                .to_string();
+                            if stripped == "Exit code: 0" {
+                                tool_output.push_str("\n[Gợi ý] Lệnh exit 0 nhưng không có output. Đừng lặp lại lệnh này — hãy kiểm tra trực tiếp bằng read_file/search_files/list_dir hoặc chuyển bước tiếp theo.");
+                            }
+                        }
+                        match loop_detector.record(&tc.name, &tc.arguments, false) {
+                            LoopSignal::None => {}
+                            LoopSignal::ReflexionWarning(_cnt, msg) => {
+                                tool_output.push_str("\n\n");
+                                tool_output.push_str(&msg);
+                            }
+                            LoopSignal::Escalate(msg) => {
+                                loop_detector.mark_escalated();
+                                let mut escalated_note = format!("\n\n[{msg}]");
+                                if !cfg.reasoning_model.trim().is_empty() {
+                                    if let Some((rp, rm)) = cfg.resolve_provider_and_model(Some(cfg.reasoning_model.trim())) {
+                                        if format!("{}::{}", rp.id, rm) != format!("{}::{}", active_provider.id, active_model) {
+                                            active_provider = rp;
+                                            active_model = rm.clone();
+                                            escalated_note.push_str(&format!(" Đã tự động leo thang sang reasoning model `{rm}`."));
+                                        }
+                                    }
+                                }
+                                tool_output.push_str(&escalated_note);
+                            }
+                            LoopSignal::CircuitOpen(msg) => {
+                                should_trip_breaker = true;
+                                let _ = self.storage.record_decision(
+                                    session_id,
+                                    "circuit_breaker_open",
+                                    assessment.tier.label(),
+                                    &tc.name,
+                                    &title,
+                                    &msg,
+                                );
+                                self.send_session_update(
+                                    session_id,
+                                    json!({
+                                        "sessionUpdate": "autonomy_decision",
+                                        "kind": "circuit_breaker_open",
+                                        "summary": msg,
+                                    }),
+                                );
+                                tool_output.push_str("\n\n");
+                                tool_output.push_str(&msg);
+                            }
+                        }
                         if let Some((ftool, ferr)) = last_failed_tool.take() {
                             memory_engine::record_recovery_lesson(
                                 &self.storage,
@@ -1726,21 +1784,63 @@ impl AcpServer {
             }
         }
 
+        let summary_files = if turn_files.is_empty() {
+            "chưa có".to_string()
+        } else {
+            let mut uniq: Vec<String> = Vec::new();
+            for f in &turn_files {
+                if !uniq.contains(f) {
+                    uniq.push(f.clone());
+                }
+            }
+            uniq.into_iter().take(12).collect::<Vec<_>>().join(", ")
+        };
+        let last_snippet = tools::truncate_chars(last_assistant_reply.trim(), 320);
+        let max_turns_summary = format!(
+            "\n\n---\n**Tóm tắt tiến độ (đã dùng hết {max_turns}/{max_turns} lượt thực thi):**\n\
+            - Số hành động công cụ đã chạy: {}\n\
+            - File đã chạm: {summary_files}\n\
+            - Ghi chú gần nhất: {}\n\
+            - Bạn có thể tăng `max_turns` trong cấu hình HQ Agent hoặc gửi 'tiếp tục từ bước còn lại' nếu cần chạy thêm.",
+            turn_actions.len(),
+            if last_snippet.is_empty() { "(không có văn bản trung gian)" } else { &last_snippet }
+        );
+        self.send_session_update(
+            session_id,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": max_turns_summary }
+            }),
+        );
+        let _ = self.storage.append_message(
+            session_id,
+            "assistant",
+            &max_turns_summary,
+            None,
+            None,
+            None,
+            None,
+        );
+        let final_reply_for_mem = if last_assistant_reply.trim().is_empty() {
+            max_turns_summary.clone()
+        } else {
+            format!("{last_assistant_reply}\n{max_turns_summary}")
+        };
         memory_engine::record_turn_episode(
             &self.storage,
             session_id,
             &cwd,
-            &provider.id,
-            &model_name,
+            &active_provider.id,
+            &active_model,
             user_prompt,
             &turn_actions,
             &turn_files,
-            &last_assistant_reply,
+            &final_reply_for_mem,
         );
         self.session_last_models
             .lock()
             .await
-            .insert(session_id.to_string(), current_model_tag);
+            .insert(session_id.to_string(), format!("{}::{}", active_provider.id, active_model));
         Ok(("max_turn_requests".to_string(), total_usage))
     }
 

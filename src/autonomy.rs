@@ -63,7 +63,7 @@ fn default_max_plan_nudges() -> usize {
     3
 }
 fn default_max_autonomy_nudges() -> usize {
-    2
+    4
 }
 fn default_max_escalations() -> usize {
     1
@@ -709,6 +709,8 @@ pub struct LoopDetector {
     escalations_used: usize,
     max_reflexion_retries: usize,
     max_escalations: usize,
+    last_norm_sig: String,
+    consecutive_same_ok: usize,
 }
 
 impl LoopDetector {
@@ -722,6 +724,8 @@ impl LoopDetector {
             escalations_used: 0,
             max_reflexion_retries: policy.max_reflexion_retries.clamp(1, 8),
             max_escalations: policy.max_escalations.clamp(0, 3),
+            last_norm_sig: String::new(),
+            consecutive_same_ok: 0,
         }
     }
 
@@ -771,9 +775,40 @@ impl LoopDetector {
             if self.state == BreakerState::HalfOpen {
                 self.state = BreakerState::Closed;
             }
+            if norm_sig == self.last_norm_sig {
+                self.consecutive_same_ok += 1;
+            } else {
+                self.last_norm_sig = norm_sig;
+                self.consecutive_same_ok = 1;
+            }
+            if self.consecutive_same_ok >= 5 {
+                self.state = BreakerState::Open;
+                return LoopSignal::CircuitOpen(format!(
+                    "CircuitBreaker OPEN: `{tool_name}` bị gọi lặp giống hệt {} lần liên tiếp mà không tạo tiến triển mới. Dừng vòng lặp an toàn.",
+                    self.consecutive_same_ok
+                ));
+            }
+            if self.consecutive_same_ok == 4 && self.escalations_used < self.max_escalations {
+                self.escalations_used += 1;
+                self.state = BreakerState::HalfOpen;
+                return LoopSignal::Escalate(format!(
+                    "No-progress loop detected: `{tool_name}` lặp 4 lần giống hệt nhau (dù exit 0). Tự động đổi chiến lược/escalate."
+                ));
+            }
+            if self.consecutive_same_ok >= 3 {
+                return LoopSignal::ReflexionWarning(
+                    self.consecutive_same_ok,
+                    format!(
+                        "[No-Progress Guard — Lặp {}/5] Bạn vừa gọi `{tool_name}` với tham số giống hệt {} lần liên tiếp (dù exit 0). DỪNG lặp lại — hãy đọc dữ liệu vừa nhận hoặc chuyển sang bước/công cụ tiếp theo để hoàn tất yêu cầu.",
+                        self.consecutive_same_ok, self.consecutive_same_ok
+                    ),
+                );
+            }
             return LoopSignal::None;
         }
 
+        self.consecutive_same_ok = 0;
+        self.last_norm_sig.clear();
         self.consecutive_failures += 1;
         let exact_cnt = {
             let c = self.exact_fail_counts.entry(exact_sig).or_insert(0);
@@ -927,7 +962,17 @@ pub fn needs_autonomy_nudge(
             "xin ý kiến bạn",
             "cho tôi biết bạn muốn",
             "bạn muốn mình",
+            "bạn muốn tiếp tục",
+            "có tiếp tục không",
+            "tôi có nên tiếp tục",
+            "tôi nên làm gì",
+            "bạn cần tôi",
+            "xác nhận giúp tôi",
+            "chọn 1 trong",
             "should i proceed",
+            "shall i continue",
+            "would you like to continue",
+            "do you want to proceed",
             "would you like me to",
             "do you want me to",
             "please confirm before",
@@ -1092,5 +1137,39 @@ mod tests {
             needs_autonomy_nudge("Kiểm tra lỗi localhost:8765", "Bạn hãy chạy lệnh curl để xem.", 0, &pol, false),
             Some(NudgeKind::ActionFirst)
         );
+        // Extra Vietnamese/English continue-prompt deflections
+        assert_eq!(
+            needs_autonomy_nudge("Sửa bug UI", "Đã kiểm tra xong file index.html. Bạn muốn tiếp tục không?", 3, &pol, false),
+            Some(NudgeKind::AskUserDeflection)
+        );
+        assert_eq!(
+            needs_autonomy_nudge("Fix build", "I found 2 warnings. Would you like to continue?", 2, &pol, false),
+            Some(NudgeKind::AskUserDeflection)
+        );
+    }
+
+    #[test]
+    fn loop_detector_catches_no_progress_repeats_on_exit_zero() {
+        let pol = AutonomyPolicy {
+            max_reflexion_retries: 3,
+            max_escalations: 1,
+            ..AutonomyPolicy::default()
+        };
+        let mut ld = LoopDetector::new(&pol);
+        let args = json!({"command": "true"});
+        assert_eq!(ld.record("run_command", &args, false), LoopSignal::None);
+        assert_eq!(ld.record("run_command", &args, false), LoopSignal::None);
+        assert!(matches!(
+            ld.record("run_command", &args, false),
+            LoopSignal::ReflexionWarning(3, _)
+        ));
+        assert!(matches!(
+            ld.record("run_command", &args, false),
+            LoopSignal::Escalate(_)
+        ));
+        assert!(matches!(
+            ld.record("run_command", &args, false),
+            LoopSignal::CircuitOpen(_)
+        ));
     }
 }
