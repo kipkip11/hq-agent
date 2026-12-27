@@ -1762,50 +1762,131 @@ pub fn build_workspace_context(
 
 /// Detect local image file paths (from Gateway attachments OR `[HQ_VISION_IMAGE:...]` desktop screenshots)
 /// and encode them as base64 for Vision models.
+/// Supports case-insensitive extensions (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.heic`, `.heif`),
+/// paths containing spaces (from attachment lines or `[HQ_VISION_IMAGE:...]`), and macOS HEIC -> JPEG conversion.
 pub fn extract_attached_images(text: &str) -> Vec<LlmImageAttachment> {
     let mut images = Vec::new();
-    let re = Regex::new(r"((?:/|[A-Za-z]:\\)[^\s\r\n\)\]]+\.(?:png|jpg|jpeg|webp|gif))").ok();
-    let Some(re) = re else {
-        return images;
-    };
-    let mut seen = Vec::new();
-    for cap in re.captures_iter(text) {
+    let mut candidate_paths: Vec<String> = Vec::new();
+
+    // 1. Explicit [HQ_VISION_IMAGE:/path/with possible spaces.png] markers
+    if let Ok(re_marker) = Regex::new(r"\[HQ_VISION_IMAGE:([^\]]+)\]") {
+        for cap in re_marker.captures_iter(text) {
+            candidate_paths.push(cap[1].trim().to_string());
+        }
+    }
+    // 2. Gateway attachment lines: `- name (image/..., N bytes): /abs/path/with spaces.HEIC`
+    if let Ok(re_att) = Regex::new(r"(?im)^-\s+[^:\r\n]+\([^)]*\):\s+((?:/|[A-Za-z]:\\)[^\r\n]+?\.(?:png|jpg|jpeg|webp|gif|heic|heif))\s*$") {
+        for cap in re_att.captures_iter(text) {
+            candidate_paths.push(cap[1].trim().to_string());
+        }
+    }
+    // 3. Fallback inline absolute image paths (case-insensitive, including .heic/.heif)
+    if let Ok(re_inline) = Regex::new(r"(?i)((?:/|[A-Za-z]:\\)[^\s\r\n\)\]]+\.(?:png|jpg|jpeg|webp|gif|heic|heif))") {
+        for cap in re_inline.captures_iter(text) {
+            let raw = cap[1].trim_end_matches(|c| matches!(c, '.' | ',' | ';' | ':' | '"' | '\'' | ']'));
+            candidate_paths.push(raw.to_string());
+        }
+    }
+
+    let mut seen: Vec<String> = Vec::new();
+    for raw_path in candidate_paths {
         if images.len() >= 4 {
             break;
         }
-        let raw_path = cap[1].trim_end_matches(|c| matches!(c, '.' | ',' | ';' | ':' | '"' | '\'' | ']'));
-        if seen.iter().any(|s| s == raw_path) {
+        if seen.iter().any(|s| s == &raw_path) {
             continue;
         }
-        let path = Path::new(raw_path);
+        let path = Path::new(&raw_path);
         if !path.is_file() {
             continue;
         }
         let Ok(meta) = fs::metadata(path) else {
             continue;
         };
-        if meta.len() == 0 || meta.len() > 5 * 1024 * 1024 {
+        if meta.len() == 0 || meta.len() > 15 * 1024 * 1024 {
             continue;
         }
-        let Ok(bytes) = fs::read(path) else {
-            continue;
-        };
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("png")
             .to_lowercase();
-        let mime = match ext.as_str() {
-            "jpg" | "jpeg" => "image/jpeg",
-            "webp" => "image/webp",
-            "gif" => "image/gif",
-            _ => "image/png",
+
+        let (bytes, mime) = if matches!(ext.as_str(), "heic" | "heif") && cfg!(target_os = "macos") {
+            let tmp_jpg = std::env::temp_dir().join(format!(
+                "hq_heic_{}_{}.jpg",
+                std::process::id(),
+                seen.len()
+            ));
+            let ok = std::process::Command::new("/usr/bin/sips")
+                .args(["-s", "format", "jpeg", "-Z", "1920"])
+                .arg(path)
+                .arg("--out")
+                .arg(&tmp_jpg)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            let converted = if ok { fs::read(&tmp_jpg).ok() } else { None };
+            let _ = fs::remove_file(&tmp_jpg);
+            if let Some(b) = converted.filter(|b| !b.is_empty()) {
+                (b, "image/jpeg")
+            } else {
+                continue;
+            }
+        } else {
+            let Ok(b) = fs::read(path) else {
+                continue;
+            };
+            let m = match ext.as_str() {
+                "jpg" | "jpeg" => "image/jpeg",
+                "webp" => "image/webp",
+                "gif" => "image/gif",
+                "heic" | "heif" => "image/heic",
+                _ => "image/png",
+            };
+            (b, m)
         };
-        seen.push(raw_path.to_string());
+
+        seen.push(raw_path);
         images.push(LlmImageAttachment {
             mime_type: mime.to_string(),
             base64_data: base64::engine::general_purpose::STANDARD.encode(bytes),
         });
     }
     images
+}
+
+#[cfg(test)]
+mod image_extract_tests {
+    use super::*;
+
+    #[test]
+    fn extract_attached_images_supports_uppercase_spaces_and_markers() {
+        let dir = std::env::temp_dir().join(format!("hq_img_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let p_space = dir.join("Screen Shot 1.PNG");
+        let p_mark = dir.join("chart_preview.jpg");
+        // Tiny valid 1x1 PNG bytes
+        let png_bytes: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+            0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89,
+        ];
+        fs::write(&p_space, png_bytes).unwrap();
+        fs::write(&p_mark, png_bytes).unwrap();
+
+        let text = format!(
+            "Kiểm tra giúp tôi\n- Screen Shot 1.PNG (image/png, 33 bytes): {}\n[HQ_VISION_IMAGE:{}]",
+            p_space.display(),
+            p_mark.display()
+        );
+        let found = extract_attached_images(&text);
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].mime_type, "image/jpeg");
+        assert_eq!(found[1].mime_type, "image/png");
+    }
 }
