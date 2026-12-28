@@ -2046,6 +2046,7 @@ pub(crate) fn is_verification_tool_call(tool_name: &str, args: &Value) -> bool {
 /// v5.5 Action-First Execution Guard:
 /// Detects when the user asked for a concrete local inspection/action on the machine/workspace,
 /// yet the model called 0 tools and responded with a passive refusal or buck-passing deflection.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn needs_action_first_nudge(user_prompt: &str, reply: &str, tools_called: usize) -> bool {
     if tools_called > 0 {
         return false;

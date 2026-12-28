@@ -24,6 +24,7 @@ impl Default for AutonomyMode {
 }
 
 impl AutonomyMode {
+    #[allow(dead_code)]
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Autonomous => "autonomous",
@@ -111,6 +112,7 @@ impl RiskTier {
 pub struct RiskAssessment {
     pub tier: RiskTier,
     pub reason: String,
+    #[allow(dead_code)]
     pub reversible: bool,
 }
 
