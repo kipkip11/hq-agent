@@ -219,11 +219,17 @@ mod tests {
         fs::write(wt2.worktree_path.join("a.txt"), "modified\n").unwrap();
         let s2 = summarize_and_maybe_cleanup(&wt2);
         assert!(s2.contains("Changes preserved safely"));
-        assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "hello\n");
+        assert_eq!(
+            fs::read_to_string(repo.join("a.txt")).unwrap().replace("\r\n", "\n"),
+            "hello\n"
+        );
 
         let merged = merge_and_cleanup_branch(&repo, &wt2.branch).expect("merge_and_cleanup_branch");
         assert!(merged.contains("Merged"));
-        assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "modified\n");
+        assert_eq!(
+            fs::read_to_string(repo.join("a.txt")).unwrap().replace("\r\n", "\n"),
+            "modified\n"
+        );
         assert!(!wt2.worktree_path.exists());
 
         std::env::remove_var("AGENT_COMMAND_STATE_DIR");
