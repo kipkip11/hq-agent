@@ -132,7 +132,7 @@ pub async fn run_subagent_task(
     // Smart dynamic toolset filtering for subagent (prevents wasting ~6,000 schema tokens!)
     let all_child_tools: Vec<_> = tools::builtin_tool_defs()
         .into_iter()
-        .filter(|t| t.name != "delegate_task" && t.name != "schedule_task")
+        .filter(|t| t.name != "delegate_task" && t.name != "delegate_swarm" && t.name != "schedule_task")
         .collect();
     let mut active_groups = token_opt::detect_intent_groups(&format!("{task} {extra_context}"));
     match role.as_str() {

@@ -619,8 +619,21 @@ impl AcpServer {
             }
         }
 
-        // Sync unified reasoning_effort setting for this prompt turn (zero disk I/O per LLM call)
-        providers::set_reasoning_effort(&cfg.reasoning_effort);
+        // v7.0 Adaptive Cognitive Router (Chặng 1):
+        // Fast-Path (0 tools, minimal prompt, low effort) for greetings/short acks;
+        // DeepReasoning (auto-escalate to reasoning_model + high effort + Swarm strategy) for complex tasks.
+        let cognitive_route = crate::cognitive_router::route_prompt(user_prompt);
+        if cognitive_route.escalate_to_reasoning_model && !cfg.reasoning_model.trim().is_empty() {
+            if let Some((rp, rm)) = cfg.resolve_provider_and_model(Some(cfg.reasoning_model.trim())) {
+                provider = rp;
+                model_name = rm;
+            }
+        }
+        let eff_reasoning_effort = cognitive_route
+            .suggested_reasoning_effort
+            .unwrap_or(&cfg.reasoning_effort);
+        providers::set_reasoning_effort(eff_reasoning_effort);
+        let eff_max_tokens = cognitive_route.max_tokens_override.or(cfg.max_tokens);
 
         self.storage
             .append_message(session_id, "user", user_prompt, None, None, None, None)?;
@@ -630,23 +643,51 @@ impl AcpServer {
         );
         self.maybe_compact_session(session_id, eff_compact)?;
 
-        let mut all_tools = self.assemble_tools(&cfg).await;
-        let mut active_groups = token_opt::detect_intent_groups(user_prompt);
-        let mut active_tools = token_opt::filter_tools_for_groups(&all_tools, &active_groups);
+        let mut all_tools = if cognitive_route.skip_tools {
+            Vec::new()
+        } else {
+            self.assemble_tools(&cfg).await
+        };
+        let mut active_groups = if cognitive_route.skip_tools {
+            HashSet::new()
+        } else {
+            let mut g = token_opt::detect_intent_groups(user_prompt);
+            if cognitive_route.tier == crate::cognitive_router::CognitiveTier::DeepReasoning {
+                g.insert("automation".to_string());
+            }
+            g
+        };
+        let mut active_tools = if cognitive_route.skip_tools {
+            Vec::new()
+        } else {
+            token_opt::filter_tools_for_groups(&all_tools, &active_groups)
+        };
 
         let refreshed_rec = self.storage.get_session(session_id)?.unwrap_or(rec);
-        let ws_ctx = tools::build_workspace_context(&cwd, cfg.load_workspace_skills, &self.storage, user_prompt);
-        let catalog_hint = token_opt::build_tool_catalog_hint(&active_groups);
-        let auto_recall = memory_engine::build_auto_recall_block(
-            &self.storage,
-            &cwd,
-            user_prompt,
-            session_id,
-        );
-        let mut dynamic_system = format!("{ws_ctx}\n{catalog_hint}");
-        // v6.0 Autonomous Policy runtime header (~45 tokens)
-        dynamic_system.push('\n');
-        dynamic_system.push_str(&autonomy::build_autonomy_prompt_block(&cfg.autonomy));
+        let mut dynamic_system = if cognitive_route.skip_tools {
+            cognitive_route.strategy_hint.to_string()
+        } else {
+            let ws_ctx = tools::build_workspace_context(&cwd, cfg.load_workspace_skills, &self.storage, user_prompt);
+            let catalog_hint = token_opt::build_tool_catalog_hint(&active_groups);
+            let mut s = format!("{ws_ctx}\n{catalog_hint}");
+            s.push('\n');
+            s.push_str(&autonomy::build_autonomy_prompt_block(&cfg.autonomy));
+            if !cognitive_route.strategy_hint.is_empty() {
+                s.push('\n');
+                s.push_str(cognitive_route.strategy_hint);
+            }
+            s
+        };
+        let auto_recall = if cognitive_route.skip_tools {
+            String::new()
+        } else {
+            memory_engine::build_auto_recall_block(
+                &self.storage,
+                &cwd,
+                user_prompt,
+                session_id,
+            )
+        };
         // v5.6 Model-Tier Adaptive Execution Boost:
         // Small/free/local LLMs perform dramatically better when given a crisp 3-line operational
         // protocol reminding them to call real tools first rather than chatting passively.
@@ -773,7 +814,16 @@ impl AcpServer {
         };
 
         let mut total_usage = LlmUsage::default();
-        let max_turns = cfg.max_turns.clamp(1, 150);
+        let max_turns = if cognitive_route.is_persistent_goal {
+            cfg.max_turns.max(45).clamp(1, 150)
+        } else {
+            cfg.max_turns.clamp(1, 150)
+        };
+        let eff_max_plan_nudges = if cognitive_route.is_persistent_goal {
+            cfg.autonomy.max_plan_nudges.max(5).clamp(1, 8)
+        } else {
+            cfg.autonomy.max_plan_nudges.clamp(0, 6)
+        };
         let mut turn_actions: Vec<String> = Vec::new();
         let mut turn_files: Vec<String> = Vec::new();
         let mut last_assistant_reply = String::new();
@@ -789,6 +839,9 @@ impl AcpServer {
         let mut plan_nudges: usize = 0;
         let mut hit_tier3_block = false;
         let mut turn_touched_plan_ids: HashSet<String> = HashSet::new();
+        let mut turn_baseline_checkpoints: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut self_heal_debugger_ran = false;
+        let mut recovered_from_error_in_turn = false;
         let mut loop_detector = autonomy::LoopDetector::new(&cfg.autonomy);
         let mut last_failed_tool: Option<(String, String)> = None;
         let mut active_provider = provider.clone();
@@ -865,7 +918,7 @@ impl AcpServer {
                 &wire_messages,
                 &active_tools,
                 cfg.temperature,
-                cfg.max_tokens,
+                eff_max_tokens,
                 ev_tx,
             );
 
@@ -1222,7 +1275,7 @@ impl AcpServer {
                 // keep executing until the plan finishes (bounded by max_plan_nudges).
                 if !turn_touched_plan_ids.is_empty()
                     && !hit_tier3_block
-                    && plan_nudges < cfg.autonomy.max_plan_nudges.clamp(0, 6)
+                    && plan_nudges < eff_max_plan_nudges
                     && _step + 1 < max_turns
                 {
                     let mut remaining_desc = Vec::new();
@@ -1277,6 +1330,27 @@ impl AcpServer {
                     &turn_files,
                     &last_assistant_reply,
                 );
+                // v7.1 Background Self-Improving Reflector (Chặng 2):
+                // Runs completely detached (0ms added user latency) to update User Persona
+                // and autonomously create/patch verified SKILL.md entries on complex turns.
+                if cognitive_route.tier != crate::cognitive_router::CognitiveTier::FastChat {
+                    crate::reflector::spawn_background_reflection(
+                        Arc::clone(&self.storage),
+                        self.http.clone(),
+                        active_provider.clone(),
+                        active_model.clone(),
+                        crate::reflector::ReflectionInput {
+                            session_id: session_id.to_string(),
+                            cwd: cwd.clone(),
+                            user_prompt: user_prompt.to_string(),
+                            actions: turn_actions.clone(),
+                            files: turn_files.clone(),
+                            outcome_reply: last_assistant_reply.clone(),
+                            ran_verification,
+                            recovered_from_error: recovered_from_error_in_turn,
+                        },
+                    );
+                }
                 self.session_last_models
                     .lock()
                     .await
@@ -1554,6 +1628,17 @@ impl AcpServer {
                     if !tool_failed {
                         if matches!(tc.name.as_str(), "write_file" | "edit_file" | "multi_edit") {
                             for f in &touched_now {
+                                if !turn_baseline_checkpoints.contains_key(f) {
+                                    let p = std::path::Path::new(f);
+                                    let resolved_p = if p.is_absolute() {
+                                        p.to_path_buf()
+                                    } else {
+                                        std::path::Path::new(&cwd).join(p)
+                                    };
+                                    if let Some(cp_id) = crate::checkpoint::latest_checkpoint_for_path(&resolved_p) {
+                                        turn_baseline_checkpoints.insert(f.clone(), cp_id);
+                                    }
+                                }
                                 if is_verifiable_code_file(f) && !edited_code_files.contains(f) {
                                     edited_code_files.push(f.clone());
                                 }
@@ -1611,9 +1696,59 @@ impl AcpServer {
                                     }
                                 }
                                 tool_output.push_str(&escalated_note);
+                                // v7.0 Self-Healing Clean-Context Debugger Escalation (once per turn):
+                                // When stuck in a repeated failure loop, spawn an unpolluted `debugger`
+                                // subagent to pinpoint the root cause from fresh context.
+                                if !self_heal_debugger_ran {
+                                    self_heal_debugger_ran = true;
+                                    let dbg_args = json!({
+                                        "role": "debugger",
+                                        "cwd": cwd,
+                                        "max_turns": 5,
+                                        "task": format!(
+                                            "Chẩn đoán nguyên nhân gốc rễ (KHÔNG đoán mò) cho lỗi lặp lại từ công cụ `{}`.\nCác file đã sửa trong phiên: {:?}\nLog lỗi gần nhất:\n{}",
+                                            tc.name,
+                                            edited_code_files,
+                                            tools::truncate_chars(&tool_output, 2200)
+                                        ),
+                                    });
+                                    if let Ok(Ok(diag)) = tokio::time::timeout(
+                                        std::time::Duration::from_secs(45),
+                                        crate::subagent::run_subagent_task(
+                                            &dbg_args,
+                                            &cwd,
+                                            &self.storage,
+                                            &self.http,
+                                            &self.mcp,
+                                            &self.procs,
+                                            &self.browser,
+                                        ),
+                                    )
+                                    .await
+                                    {
+                                        self.send_session_update(
+                                            session_id,
+                                            json!({
+                                                "sessionUpdate": "autonomy_decision",
+                                                "kind": "self_heal_debugger",
+                                                "summary": "Đã gọi Debugger tách ngữ cảnh sạch để chẩn đoán lỗi lặp lại.",
+                                            }),
+                                        );
+                                        tool_output.push_str("\n\n[HQ v7.0 Self-Heal Debugger Diagnosis]\n");
+                                        tool_output.push_str(&tools::truncate_chars(&diag, 2200));
+                                    }
+                                }
                             }
                             LoopSignal::CircuitOpen(msg) => {
                                 should_trip_breaker = true;
+                                // v7.0 Auto-Checkpoint Rollback: restore pre-turn baseline snapshots
+                                // so broken experimental edits never leave the repository corrupted.
+                                let mut rolled_back: Vec<String> = Vec::new();
+                                for (fpath, cp_id) in &turn_baseline_checkpoints {
+                                    if crate::checkpoint::restore_checkpoint(cp_id, None).is_ok() {
+                                        rolled_back.push(format!("{fpath} (cp:{cp_id})"));
+                                    }
+                                }
                                 let _ = self.storage.record_decision(
                                     session_id,
                                     "circuit_breaker_open",
@@ -1626,15 +1761,26 @@ impl AcpServer {
                                     session_id,
                                     json!({
                                         "sessionUpdate": "autonomy_decision",
-                                        "kind": "circuit_breaker_open",
-                                        "summary": msg,
+                                        "kind": if rolled_back.is_empty() { "circuit_breaker_open" } else { "auto_rollback" },
+                                        "summary": if rolled_back.is_empty() {
+                                            msg.clone()
+                                        } else {
+                                            format!("{msg} | Đã tự động hoàn tác {} tệp về checkpoint an toàn.", rolled_back.len())
+                                        },
                                     }),
                                 );
                                 tool_output.push_str("\n\n");
                                 tool_output.push_str(&msg);
+                                if !rolled_back.is_empty() {
+                                    tool_output.push_str(&format!(
+                                        "\n[HQ v7.0 Auto-Rollback] Đã khôi phục nguyên trạng: {}",
+                                        rolled_back.join(", ")
+                                    ));
+                                }
                             }
                         }
                         if let Some((ftool, ferr)) = last_failed_tool.take() {
+                            recovered_from_error_in_turn = true;
                             memory_engine::record_recovery_lesson(
                                 &self.storage,
                                 &cwd,
@@ -1681,9 +1827,59 @@ impl AcpServer {
                                     }),
                                 );
                                 tool_output.push_str(&escalated_note);
+                                // v7.0 Self-Healing Clean-Context Debugger Escalation (once per turn):
+                                // When stuck in a repeated failure loop, spawn an unpolluted `debugger`
+                                // subagent to pinpoint the root cause from fresh context.
+                                if !self_heal_debugger_ran {
+                                    self_heal_debugger_ran = true;
+                                    let dbg_args = json!({
+                                        "role": "debugger",
+                                        "cwd": cwd,
+                                        "max_turns": 5,
+                                        "task": format!(
+                                            "Chẩn đoán nguyên nhân gốc rễ (KHÔNG đoán mò) cho lỗi lặp lại từ công cụ `{}`.\nCác file đã sửa trong phiên: {:?}\nLog lỗi gần nhất:\n{}",
+                                            tc.name,
+                                            edited_code_files,
+                                            tools::truncate_chars(&tool_output, 2200)
+                                        ),
+                                    });
+                                    if let Ok(Ok(diag)) = tokio::time::timeout(
+                                        std::time::Duration::from_secs(45),
+                                        crate::subagent::run_subagent_task(
+                                            &dbg_args,
+                                            &cwd,
+                                            &self.storage,
+                                            &self.http,
+                                            &self.mcp,
+                                            &self.procs,
+                                            &self.browser,
+                                        ),
+                                    )
+                                    .await
+                                    {
+                                        self.send_session_update(
+                                            session_id,
+                                            json!({
+                                                "sessionUpdate": "autonomy_decision",
+                                                "kind": "self_heal_debugger",
+                                                "summary": "Đã gọi Debugger tách ngữ cảnh sạch để chẩn đoán lỗi lặp lại.",
+                                            }),
+                                        );
+                                        tool_output.push_str("\n\n[HQ v7.0 Self-Heal Debugger Diagnosis]\n");
+                                        tool_output.push_str(&tools::truncate_chars(&diag, 2200));
+                                    }
+                                }
                             }
                             LoopSignal::CircuitOpen(msg) => {
                                 should_trip_breaker = true;
+                                // v7.0 Auto-Checkpoint Rollback: restore pre-turn baseline snapshots
+                                // so broken experimental edits never leave the repository corrupted.
+                                let mut rolled_back: Vec<String> = Vec::new();
+                                for (fpath, cp_id) in &turn_baseline_checkpoints {
+                                    if crate::checkpoint::restore_checkpoint(cp_id, None).is_ok() {
+                                        rolled_back.push(format!("{fpath} (cp:{cp_id})"));
+                                    }
+                                }
                                 let _ = self.storage.record_decision(
                                     session_id,
                                     "circuit_breaker_open",
@@ -1696,12 +1892,22 @@ impl AcpServer {
                                     session_id,
                                     json!({
                                         "sessionUpdate": "autonomy_decision",
-                                        "kind": "circuit_breaker_open",
-                                        "summary": msg,
+                                        "kind": if rolled_back.is_empty() { "circuit_breaker_open" } else { "auto_rollback" },
+                                        "summary": if rolled_back.is_empty() {
+                                            msg.clone()
+                                        } else {
+                                            format!("{msg} | Đã tự động hoàn tác {} tệp về checkpoint an toàn.", rolled_back.len())
+                                        },
                                     }),
                                 );
                                 tool_output.push_str("\n\n");
                                 tool_output.push_str(&msg);
+                                if !rolled_back.is_empty() {
+                                    tool_output.push_str(&format!(
+                                        "\n[HQ v7.0 Auto-Rollback] Đã khôi phục nguyên trạng: {}",
+                                        rolled_back.join(", ")
+                                    ));
+                                }
                             }
                         }
                     }

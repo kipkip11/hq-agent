@@ -1,0 +1,49 @@
+{
+  "binary": "/Users/hoangquoc/.agent-command/bin/hq-agent",
+  "version": "hq-agent 7.2.0",
+  "passed": 5,
+  "total": 5,
+  "pass_rate_pct": 100.0,
+  "results": [
+    {
+      "id": "B1",
+      "title": "Fast-Path Greeting (0 tools)",
+      "passed": true,
+      "elapsed_ms": 2566,
+      "tool_calls": 0,
+      "detail": "reply=\"Hello! I'm ready to help. What do you need assistance with today?\""
+    },
+    {
+      "id": "B2",
+      "title": "Exact Codebase Inspection",
+      "passed": true,
+      "elapsed_ms": 6724,
+      "tool_calls": 1,
+      "detail": "found_7.2.0=True, tools=['Read: /Users/hoangquoc/Development/hq_agent/Cargo.toml']"
+    },
+    {
+      "id": "B3",
+      "title": "Autonomous Bugfix + Independent Pytest",
+      "passed": true,
+      "elapsed_ms": 27749,
+      "tool_calls": 5,
+      "detail": "independent_pytest_rc=0 (..                                                                       [100%]\n2 passed in 0.00s)"
+    },
+    {
+      "id": "B4",
+      "title": "Supreme Fleet Commander (Hub + Windows)",
+      "passed": true,
+      "elapsed_ms": 11023,
+      "tool_calls": 2,
+      "detail": "used_fleet=True, tools=['Fleet (hub): health', 'Fleet (hub): machines']"
+    },
+    {
+      "id": "B5",
+      "title": "Omni-Command Excel Report via Gateway",
+      "passed": true,
+      "elapsed_ms": 71531,
+      "tool_calls": 5,
+      "detail": "new_xlsx=bao_cao_doanh_thu_q2_2027_20261231_002956.xlsx (8320B), used_omni=True, tools=['Fleet (hub): omni_run', 'List: /Users/hoangquoc/Development/hq_agent', 'Analyze Project: overview']"
+    }
+  ]
+}

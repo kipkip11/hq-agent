@@ -767,8 +767,50 @@ pub fn route_relevant_skills(
         // Executive Reports & Deep Research
         (
             &["báo cáo", "report", "pdf", "docx", "xlsx", "pptx", "nghiên cứu sâu", "research"],
-            &["executive-report-studio", "deep-research-storm"],
+            &["executive-report-studio", "deep-research-storm", "repo-markitdown"],
             32,
+        ),
+        // Google Maps & Structured Web Scraping
+        (
+            &["google maps", "quán ăn", "quán cafe", "địa điểm", "cào maps", "cào bản đồ"],
+            &["repo-google-maps-scrapper", "repo-scrapling", "scrapling-extract", "repo-stealth-browser-mcp"],
+            42,
+        ),
+        // Diagrams & Architecture Flowcharts
+        (
+            &["sơ đồ", "vẽ sơ đồ", "diagram", "flowchart", "kiến trúc hệ thống", "sequence diagram", "drawio", "draw.io", "erd"],
+            &["repo-drawio-skill"],
+            42,
+        ),
+        // Security Audit & Pentest
+        (
+            &["bảo mật", "security", "pentest", "lỗ hổng", "owasp", "xss", "sql injection", "ssrf", "kiểm toán bảo mật"],
+            &["security-audit", "security-and-hardening", "repo-claude-code-security-review", "repo-trailofbits-skills"],
+            38,
+        ),
+        // DevOps: GitHub Actions local, Reverse Proxy HTTPS, Docker Compose
+        (
+            &["github actions", "chạy workflow local", "ci/cd", "reverse proxy", "https tự động", "ssl", "docker-compose", "docker compose", "caddy"],
+            &["repo-act", "repo-caddy", "repo-awesome-compose", "repo-compose-examples", "repo-preevy", "ci-cd-and-automation"],
+            38,
+        ),
+        // Backend APIs (FastAPI, Hono, Supabase, SQLModel)
+        (
+            &["fastapi", "hono", "supabase", "sqlmodel", "rest api", "viết api", "tạo api", "backend api"],
+            &["repo-full-stack-fastapi-template", "repo-hono", "repo-supabase-py", "repo-sqlmodel", "api-and-interface-design"],
+            36,
+        ),
+        // Reverse Engineering
+        (
+            &["dịch ngược", "reverse engineer", "decompile", "giải mã apk", "firmware", "frida", "binary"],
+            &["reverse-engineer-anything"],
+            42,
+        ),
+        // Social / YouTube / Web Reading
+        (
+            &["youtube", "phụ đề", "transcript", "reddit", "twitter", "xiaohongshu", "bilibili", "đọc link", "mạng xã hội"],
+            &["agent-reach", "repo-agent-reach"],
+            40,
         ),
     ];
 
@@ -799,6 +841,23 @@ pub fn route_relevant_skills(
         // Exact skill name mention in prompt -> highest priority
         if low.contains(&name_low) && name_low.len() >= 4 {
             score += 60;
+        }
+
+        // Repo Vault skills (`repo-<slug>`): match the actual repo slug even when user
+        // omits the `repo-` prefix (e.g., "hono", "scrapling", "google maps scrapper", "fd", "act").
+        if let Some(repo_slug) = name_low.strip_prefix("repo-") {
+            if !repo_slug.is_empty() {
+                let spaced = repo_slug.replace(['-', '_'], " ");
+                let slug_match = if repo_slug.len() >= 4 {
+                    low.contains(repo_slug) || (spaced != repo_slug && low.contains(&spaced))
+                } else {
+                    low.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+                        .any(|w| w == repo_slug)
+                };
+                if slug_match {
+                    score += 65;
+                }
+            }
         }
 
         // Domain intent rule boosts

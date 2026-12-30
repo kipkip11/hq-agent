@@ -605,6 +605,55 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
             }),
         },
         LlmToolDef {
+            name: "delegate_swarm".to_string(),
+            description: "HQ Agent v7.0 Parallel Subagent Swarm: run 2..6 specialist subagents CONCURRENTLY (fan-out/fan-in via join_all). Parallel mutating workers automatically run in isolated git worktrees (hq-sub/*) so edits never collide. Use action='merge' with branch='hq-sub/...' after QC passes, or action='list_worktrees'.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["run", "merge", "list_worktrees"], "description": "Swarm action (default 'run')" },
+                    "workers": {
+                        "type": "array",
+                        "description": "1..6 concurrent worker specs for action='run'",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string", "description": "Short worker name (e.g. 'arch', 'sec', 'dev-api')" },
+                                "role": { "type": "string", "enum": ["architect", "reviewer", "debugger", "researcher", "implementer", "qc", "designer"] },
+                                "task": { "type": "string", "description": "Focused assignment for this worker" },
+                                "context": { "type": "string" },
+                                "model": { "type": "string" },
+                                "max_turns": { "type": "integer" },
+                                "isolate": { "type": "boolean" }
+                            },
+                            "required": ["task"]
+                        }
+                    },
+                    "shared_context": { "type": "string", "description": "Optional shared context broadcast to all workers" },
+                    "branch": { "type": "string", "description": "Target hq-sub/* branch for action='merge'" },
+                    "cwd": { "type": "string" },
+                    "max_turns": { "type": "integer", "description": "Default max turns per worker (1..15, default 8)" }
+                }
+            }),
+        },
+        LlmToolDef {
+            name: "fleet_control".to_string(),
+            description: "HQ Agent v7.2 Supreme Fleet & Omni-Gateway Controller: check Hub health ('health'), list online Mac/Windows/Ubuntu fleet machines ('machines'), execute commands remotely on Windows/Ubuntu/Mac spokes ('exec'), or trigger the 4-lane Omni-Command engine ('omni_run' for Excel/Word/PPTX reports, Fast-Path OS apps/audio, Browser search, Desktop GUI).".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["health", "machines", "exec", "omni_run"] },
+                    "machine": { "type": "string", "description": "Target machine_id (e.g. 'admin-pc-d102', 'admin-pc-a87e', or omit/'hub' for local Hub)" },
+                    "command": { "type": "string", "description": "Command to run on remote machine (for action='exec')" },
+                    "cwd": { "type": "string" },
+                    "shell": { "type": "string", "enum": ["auto", "powershell", "cmd", "bash", "zsh"] },
+                    "timeout_secs": { "type": "integer" },
+                    "text": { "type": "string", "description": "Natural-language Omni command (for action='omni_run', e.g. 'Tạo báo cáo Excel doanh thu Q1')" },
+                    "mode": { "type": "string", "enum": ["dry-run", "drive"], "description": "Execution mode for omni_run (default 'dry-run')" }
+                },
+                "required": ["action"]
+            }),
+        },
+        LlmToolDef {
             name: "verify_project".to_string(),
             description: "Cross-Platform & Multi-Language Project Verifier (Hermes verify engine in pure Rust): detects and runs build/lint/test recipes for Flutter/Dart, Web (Next.js/Vite/SvelteKit/Astro/Nuxt/Node), Python (uv/poetry/Django/FastAPI/Flask/pytest), Rust (Cargo), Go, iOS/macOS (Swift/Xcode), Android (Gradle/ADB), Maven, .NET/C#, CMake/C++, Docker Compose. Also lists toolchains/devices ('devices') and captures real Android/iOS Simulator UI screenshots ('mobile_screenshot' -> [HQ_VISION_IMAGE]).".to_string(),
             parameters: json!({
@@ -714,7 +763,7 @@ pub fn tool_kind(tool_name: &str) -> &'static str {
     match tool_name {
         "read_file" | "list_dir" | "search_files" | "memory_read" | "session_search" => "read",
         "write_file" | "edit_file" | "memory_write" | "skill_manager" | "plugin_manager" | "design_studio" | "office_studio" => "edit",
-        "run_command" | "process_manage" | "desktop_control" | "browser_control" | "python_exec" | "schedule_task" | "delegate_task" | "verify_project" | "network_ops" => "execute",
+        "run_command" | "process_manage" | "desktop_control" | "browser_control" | "python_exec" | "schedule_task" | "delegate_task" | "delegate_swarm" | "fleet_control" | "verify_project" | "network_ops" => "execute",
         "web_fetch" | "web_search" | "media_generate" | "chat_bridge" => "fetch",
         _ => "other",
     }
@@ -853,6 +902,20 @@ pub fn tool_display_title(tool_name: &str, args: &Value) -> String {
             let t = args.get("task").and_then(|v| v.as_str()).unwrap_or("");
             format!("Subagent: {}", truncate_chars(t, 56))
         }
+        "delegate_swarm" => {
+            let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("run");
+            let cnt = args.get("workers").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+            if act == "run" && cnt > 0 {
+                format!("Swarm ({cnt} workers parallel)")
+            } else {
+                format!("Swarm: {act}")
+            }
+        }
+        "fleet_control" => {
+            let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("machines");
+            let m = args.get("machine").and_then(|v| v.as_str()).unwrap_or("hub");
+            format!("Fleet ({m}): {act}")
+        }
         "design_studio" => {
             let act = args.get("action").and_then(|v| v.as_str()).unwrap_or("list_styles");
             format!("Design Studio: {act}")
@@ -981,6 +1044,8 @@ pub async fn execute_tool(
         "task_planner" => planner::exec_task_planner(args, storage),
         "schedule_task" => scheduler::exec_schedule_task(args, cwd, storage),
         "delegate_task" => Box::pin(subagent::run_subagent_task(args, cwd, storage, http, mcp, procs, browser)).await,
+        "delegate_swarm" => Box::pin(crate::swarm::exec_delegate_swarm(args, cwd, storage, http, mcp, procs, browser)).await,
+        "fleet_control" => crate::fleet_tool::exec_fleet_control(args, http).await,
         "design_studio" => design_studio::exec_design_studio(args, cwd, http, browser).await,
         "verify_project" => verifier::exec_verify_project(args, cwd).await,
         "network_ops" => network_ops::exec_network_ops(args, cwd, http).await,
@@ -1063,6 +1128,15 @@ fn exec_read_file(args: &Value, cwd: &str) -> Result<String, String> {
     }
     let s_idx = (start - 1).min(total);
     let e_idx = end.min(total);
+    if s_idx >= total || s_idx >= e_idx {
+        return Ok(format!(
+            "File '{}' has {} lines; requested range {}-{} is out of bounds or empty.",
+            path.display(),
+            total,
+            start,
+            end
+        ));
+    }
     let hashline = arg_bool(args, &["hashline", "hash_lines", "anchors"]).unwrap_or(false);
     let mut out = format!(
         "File: {} (lines {}-{} of {}{})\n",
@@ -1576,6 +1650,7 @@ fn exec_memory_read(args: &Value, storage: &Storage) -> Result<String, String> {
         .unwrap_or(8);
 
     let rows = storage.memory_read(q)?;
+    let profile_rows = storage.list_user_profile(12).unwrap_or_default();
     let episodes = if include_episodes {
         if let Some(query_str) = q.map(str::trim).filter(|s| !s.is_empty()) {
             storage.search_episodes(query_str, None, limit).unwrap_or_default()
@@ -1586,11 +1661,23 @@ fn exec_memory_read(args: &Value, storage: &Storage) -> Result<String, String> {
         Vec::new()
     };
 
-    if rows.is_empty() && episodes.is_empty() {
+    if rows.is_empty() && profile_rows.is_empty() && episodes.is_empty() {
         return Ok("No matching memory entries or work episodes found.".to_string());
     }
     let mut out = String::new();
+    if !profile_rows.is_empty() {
+        out.push_str("[User Persona & Preferences (Self-Learned)]\n");
+        for p in profile_rows {
+            out.push_str(&format!(
+                "- [{} | conf={:.2} | hits={}] {}: {}\n",
+                p.category, p.confidence, p.hits, p.key, p.value
+            ));
+        }
+    }
     if !rows.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
         out.push_str("[Long-Term Memory Facts]\n");
         for (k, v, ts) in rows {
             out.push_str(&format!("- [{k}] ({ts}): {v}\n"));
@@ -1628,6 +1715,20 @@ fn exec_memory_write(args: &Value, storage: &Storage) -> Result<String, String> 
         .get("value")
         .and_then(|v| v.as_str())
         .ok_or("Missing 'value'")?;
+    let scope = args
+        .get("scope")
+        .and_then(|v| v.as_str())
+        .unwrap_or("memory")
+        .trim()
+        .to_lowercase();
+    if scope == "user_profile" || scope == "persona" {
+        let cat = args
+            .get("category")
+            .and_then(|v| v.as_str())
+            .unwrap_or("style");
+        storage.upsert_user_profile(key, cat, value, 0.90)?;
+        return Ok(format!("Saved user profile trait '{key}' (category={cat})."));
+    }
     storage.memory_write(key, value)?;
     Ok(format!("Saved memory key '{key}'."))
 }
@@ -1799,13 +1900,88 @@ pub fn build_workspace_context(
         } else {
             "dùng `plugin_manager` để tạo/nạp nóng plugin mới"
         };
-        ctx.push_str(&format!(
-            "\n[HQ Plugins đang bật: {} — {}]\n",
-            enabled_plugs.len(),
-            invoke_hint
-        ));
-        for (_, m) in enabled_plugs.into_iter().take(10) {
-            ctx.push_str(&format!("  * {}: {}\n", m.id, truncate_chars(&m.description, 100)));
+        let prompt_low = user_prompt.to_lowercase();
+        let prompt_tokens: Vec<&str> = prompt_low
+            .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+            .filter(|w| w.chars().count() >= 3)
+            .collect();
+        let mut scored_plugs: Vec<(usize, &plugins::PluginManifest)> = enabled_plugs
+            .iter()
+            .map(|(_, m)| {
+                let id_low = m.id.to_lowercase();
+                let base = id_low.strip_prefix("skill-").unwrap_or(&id_low);
+                let spaced = base.replace(['-', '_'], " ");
+                let desc_low = m.description.to_lowercase();
+                let mut sc = 0usize;
+                if base.len() >= 4 && (prompt_low.contains(base) || (spaced != base && prompt_low.contains(&spaced))) {
+                    sc += 50;
+                }
+                for tok in &prompt_tokens {
+                    if base.contains(tok) {
+                        sc += 12;
+                    } else if desc_low.contains(tok) {
+                        sc += 4;
+                    }
+                }
+                (sc, m)
+            })
+            .collect();
+        scored_plugs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
+        let matched_plugs: Vec<_> = scored_plugs.iter().filter(|(sc, _)| *sc >= 12).take(6).collect();
+        if !matched_plugs.is_empty() {
+            ctx.push_str(&format!(
+                "\n[HQ Plugins khớp mục tiêu ({} / {} đang bật) — {}]\n",
+                matched_plugs.len(),
+                enabled_plugs.len(),
+                invoke_hint
+            ));
+            for (_, m) in matched_plugs {
+                ctx.push_str(&format!("  * {}: {}\n", m.id, truncate_chars(&m.description, 100)));
+            }
+        } else {
+            ctx.push_str(&format!(
+                "\n[HQ Plugins đang bật: {} — {}]\n",
+                enabled_plugs.len(),
+                invoke_hint
+            ));
+            for (_, m) in enabled_plugs.into_iter().take(5) {
+                ctx.push_str(&format!("  * {}: {}\n", m.id, truncate_chars(&m.description, 100)));
+            }
+        }
+    }
+
+    // Compact Repo Vault catalog (~120 tokens) so HQ Agent immediately knows every indexed repo
+    // and searches it via `mcp__hq_studio_vault__repo_search` / `repo_read_file` without asking back.
+    if let Some(repos_dir) = skills::studio_vault_skills_dir().parent().map(|p| p.join("repos")) {
+        if let Ok(rd) = fs::read_dir(&repos_dir) {
+            let mut repo_slugs: Vec<String> = rd
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if name.starts_with('.') {
+                        return None;
+                    }
+                    let is_dir = e.path().is_dir();
+                    if is_dir { Some(name) } else { None }
+                })
+                .collect();
+            repo_slugs.sort();
+            if !repo_slugs.is_empty() {
+                let total = repo_slugs.len();
+                let shown: Vec<String> = repo_slugs.into_iter().take(80).collect();
+                let suffix = if total > 80 {
+                    format!(" … (+{} repo)", total - 80)
+                } else {
+                    String::new()
+                };
+                ctx.push_str(&format!(
+                    "\n[Kho Repo Vault ({} repos): {}{} — Khi người dùng nhắc bất kỳ repo nào ở đây, gọi ngay `mcp__hq_studio_vault__repo_search` / `repo_read_file` (hoặc đọc trực tiếp tại `{}`/<slug>), TUYỆT ĐỐI không hỏi lại repo đó là gì]\n",
+                    total,
+                    shown.join(", "),
+                    suffix,
+                    repos_dir.display(),
+                ));
+            }
         }
     }
 

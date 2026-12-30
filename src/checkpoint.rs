@@ -109,6 +109,18 @@ pub fn auto_snapshot_before_modify(path: &Path, reason: &str) -> Option<String> 
     create_checkpoint(path, reason).ok().map(|m| m.id)
 }
 
+/// Find the most recent checkpoint ID created for `path` (used by v7.0 Self-Heal Auto-Rollback).
+pub fn latest_checkpoint_for_path(path: &Path) -> Option<String> {
+    let canonical = fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .display()
+        .to_string();
+    load_all_checkpoints()
+        .into_iter()
+        .find(|m| m.original_path == canonical)
+        .map(|m| m.id)
+}
+
 pub fn restore_checkpoint(id: &str, target_override: Option<&Path>) -> Result<String, String> {
     let clean_id = id.trim();
     if clean_id.is_empty() || clean_id.contains("..") || clean_id.contains('/') || clean_id.contains('\\') {

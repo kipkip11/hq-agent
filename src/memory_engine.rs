@@ -233,9 +233,83 @@ fn format_episode_line(ep: &EpisodeRecord, current_session_id: &str) -> String {
     format!("- [{ts_short} | {prov} | {scope_tag}] {}", parts.join(" | "))
 }
 
-/// Multi-Signal Hybrid Auto-Recall (Workspace Recency + BM25 FTS5 Relevance).
+/// Tokenize multilingual Vietnamese/English text into normalized terms for offline cosine similarity.
+pub fn tokenize_semantic(text: &str) -> HashMap<String, f64> {
+    let mut tf: HashMap<String, f64> = HashMap::new();
+    let mut buf = String::new();
+    let push_tok = |tok: &str, map: &mut HashMap<String, f64>| {
+        if tok.chars().count() < 2 {
+            return;
+        }
+        const STOP: &[&str] = &[
+            "the", "and", "for", "with", "that", "this", "from", "have", "your",
+            "của", "cho", "với", "các", "một", "này", "được", "không", "bạn", "tôi", "hãy", "làm",
+        ];
+        if STOP.contains(&tok) {
+            return;
+        }
+        *map.entry(tok.to_string()).or_insert(0.0) += 1.0;
+    };
+    for ch in text.chars() {
+        if ch.is_alphanumeric() || ch == '_' || ch == '-' {
+            for lc in ch.to_lowercase() {
+                buf.push(lc);
+            }
+        } else if !buf.is_empty() {
+            push_tok(&buf, &mut tf);
+            buf.clear();
+        }
+    }
+    if !buf.is_empty() {
+        push_tok(&buf, &mut tf);
+    }
+    tf
+}
+
+/// Compute offline TF cosine similarity in [0.0, 1.0] (0 external API latency).
+pub fn cosine_similarity(a: &HashMap<String, f64>, b: &HashMap<String, f64>) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let mut dot = 0.0f64;
+    for (k, va) in a {
+        if let Some(vb) = b.get(k) {
+            dot += va * vb;
+        }
+    }
+    if dot <= 0.0 {
+        return 0.0;
+    }
+    let norm_a = a.values().map(|v| v * v).sum::<f64>().sqrt();
+    let norm_b = b.values().map(|v| v * v).sum::<f64>().sqrt();
+    if norm_a <= 0.0 || norm_b <= 0.0 {
+        return 0.0;
+    }
+    (dot / (norm_a * norm_b)).clamp(0.0, 1.0)
+}
+
+/// Extract mentioned filenames/basenames (e.g. `acp.rs`, `freefall_controller.dart`) for File-Graph affinity.
+fn extract_mentioned_filenames(prompt: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for raw in prompt.split_whitespace() {
+        let cleaned = raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '.' && c != '_' && c != '-' && c != '/');
+        if let Some(dot) = cleaned.rfind('.') {
+            let ext = &cleaned[dot + 1..];
+            if !ext.is_empty() && ext.len() <= 6 && ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+                let base = cleaned.rsplit('/').next().unwrap_or(cleaned).to_lowercase();
+                if base.len() >= 4 {
+                    out.insert(base);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Multi-Signal Hybrid Auto-Recall v7.1 (Workspace Recency + FTS5 BM25 + Cosine Semantic Similarity
+/// + File-Graph Affinity + Self-Learned User Persona).
 /// Injected into the dynamic system block so HQ Agent NEVER suffers amnesia across
-/// provider switches, model switches, restarts, or brand-new sessions (~300-480 tokens max).
+/// provider switches, model switches, restarts, or brand-new sessions (~380-560 tokens max).
 pub fn build_auto_recall_block(
     storage: &Storage,
     workspace_cwd: &str,
@@ -243,45 +317,93 @@ pub fn build_auto_recall_block(
     current_session_id: &str,
 ) -> String {
     let norm_cwd = normalize_cwd(workspace_cwd);
-    let mut picked: Vec<EpisodeRecord> = Vec::new();
+    let mut candidates: Vec<(EpisodeRecord, f64)> = Vec::new();
     let mut seen_ids: HashSet<i64> = HashSet::new();
 
-    // Signal 1: Most recent episodes in this exact workspace (captures immediate prior work
-    // even when the user asks a vague question like "lúc nãy bạn vừa làm gì?").
+    let query_tf = tokenize_semantic(user_prompt);
+    let mentioned_files = extract_mentioned_filenames(user_prompt);
+
+    let score_episode = |ep: &EpisodeRecord, base_bonus: f64| -> f64 {
+        let doc_text = format!(
+            "{} {} {} {}",
+            ep.user_intent, ep.actions_summary, ep.files_touched, ep.outcome_summary
+        );
+        let sim = cosine_similarity(&query_tf, &tokenize_semantic(&doc_text));
+        let mut score = base_bonus + sim * 2.2;
+        if !norm_cwd.is_empty() && ep.workspace_cwd == norm_cwd {
+            score += 0.65;
+        }
+        // Signal 4: File-Graph Affinity (huge boost when episode touched a file named in prompt!)
+        if !mentioned_files.is_empty() && !ep.files_touched.is_empty() {
+            let low_files = ep.files_touched.to_lowercase();
+            if mentioned_files.iter().any(|f| low_files.contains(f)) {
+                score += 1.6;
+            }
+        }
+        score
+    };
+
+    // Signal 1: Most recent episodes in this exact workspace
     if !norm_cwd.is_empty() {
-        if let Ok(recent) = storage.recent_episodes_for_workspace(&norm_cwd, 5) {
-            for ep in recent {
+        if let Ok(recent) = storage.recent_episodes_for_workspace(&norm_cwd, 8) {
+            for (rank, ep) in recent.into_iter().enumerate() {
                 if seen_ids.insert(ep.id) {
-                    picked.push(ep);
+                    let recency_bonus = 1.0 - (rank as f64 * 0.08);
+                    let sc = score_episode(&ep, recency_bonus);
+                    candidates.push((ep, sc));
                 }
             }
         }
     }
 
-    // Signal 2: BM25 FTS5 semantic/keyword recall across workspace & global history
+    // Signal 2: BM25 FTS5 keyword recall across workspace & global history
     if !user_prompt.trim().is_empty() {
-        if let Ok(hits) = storage.search_episodes(user_prompt, None, 5) {
-            for ep in hits {
+        if let Ok(hits) = storage.search_episodes(user_prompt, None, 8) {
+            for (rank, ep) in hits.into_iter().enumerate() {
                 if seen_ids.insert(ep.id) {
-                    picked.push(ep);
+                    let bm25_bonus = 1.25 - (rank as f64 * 0.08);
+                    let sc = score_episode(&ep, bm25_bonus);
+                    candidates.push((ep, sc));
                 }
             }
         }
     }
 
-    // Signal 3: If workspace had zero episodes yet, include top 2 recent global episodes
-    if picked.is_empty() {
-        if let Ok(global_recent) = storage.recent_episodes_global(2) {
-            for ep in global_recent {
-                if seen_ids.insert(ep.id) {
-                    picked.push(ep);
+    // Signal 3: Global recent pool for cross-workspace semantic hits
+    if let Ok(global_recent) = storage.recent_episodes_global(6) {
+        for ep in global_recent {
+            if seen_ids.insert(ep.id) {
+                let sc = score_episode(&ep, 0.25);
+                if candidates.len() < 4 || sc >= 0.75 {
+                    candidates.push((ep, sc));
                 }
+            }
+        }
+    }
+
+    candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let mut picked: Vec<EpisodeRecord> = candidates.into_iter().take(6).map(|(e, _)| e).collect();
+    picked.sort_by_key(|e| e.id);
+
+    // Signal 5: Self-Learned User Persona & Preferences (Hermes Honcho-style)
+    let mut profile_block = String::new();
+    if let Ok(traits) = storage.list_user_profile(8) {
+        let high_conf: Vec<_> = traits.into_iter().filter(|t| t.confidence >= 0.55).take(6).collect();
+        if !high_conf.is_empty() {
+            profile_block.push_str("[Hồ sơ & Gu làm việc của người dùng (User Persona — tự học):]\n");
+            for t in high_conf {
+                profile_block.push_str(&format!(
+                    "- [{}] {}: {}\n",
+                    t.category,
+                    t.key,
+                    tools::truncate_chars(&t.value, 110)
+                ));
             }
         }
     }
 
     let mut lessons_block = String::new();
-    if let Ok(lessons) = storage.search_lessons(user_prompt, Some(&norm_cwd), 3) {
+    if let Ok(lessons) = storage.search_lessons(user_prompt, Some(&norm_cwd), 4) {
         if !lessons.is_empty() {
             lessons_block.push_str("\n[Bài học kinh nghiệm tự học (Auto-Lesson Memory — tránh lặp lỗi cũ):]\n");
             for l in lessons {
@@ -295,26 +417,30 @@ pub fn build_auto_recall_block(
         }
     }
 
-    if picked.is_empty() {
+    if picked.is_empty() && profile_block.is_empty() {
         return lessons_block;
     }
 
-    // Prioritize cross-session episodes first when current session is brand new,
-    // and sort chronologically (oldest -> newest) among the top 6 selected for natural reading.
-    picked.truncate(6);
-    picked.sort_by_key(|e| e.id);
-
-    let mut block = String::from(
-        "[Trí nhớ công việc gần đây & liên quan (Auto-Recall — tự động đồng bộ giữa mọi Provider/Model/Phiên):]\n",
-    );
-    let max_chars = 1900usize;
-    for ep in &picked {
-        let line = format_episode_line(ep, current_session_id);
-        if block.len() + line.len() + 2 > max_chars {
-            break;
+    let mut block = String::new();
+    if !profile_block.is_empty() {
+        block.push_str(&profile_block);
+        if !picked.is_empty() {
+            block.push('\n');
         }
-        block.push_str(&line);
-        block.push('\n');
+    }
+    if !picked.is_empty() {
+        block.push_str(
+            "[Trí nhớ công việc gần đây & liên quan (Auto-Recall Hybrid: Recency + BM25 + Semantic + File-Graph — đồng bộ mọi Provider/Model/Phiên):]\n",
+        );
+        let max_chars = 2300usize;
+        for ep in &picked {
+            let line = format_episode_line(ep, current_session_id);
+            if block.len() + line.len() + 2 > max_chars {
+                break;
+            }
+            block.push_str(&line);
+            block.push('\n');
+        }
     }
     if !lessons_block.is_empty() {
         block.push_str(&lessons_block);

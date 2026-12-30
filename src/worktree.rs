@@ -110,6 +110,78 @@ pub fn summarize_and_maybe_cleanup(handle: &WorktreeHandle) -> String {
     out
 }
 
+/// List active `hq-sub/*` temporary worktrees in the given Git repository.
+pub fn list_hq_worktrees(cwd: &Path) -> Result<String, String> {
+    let root_str = git_stdout(cwd, &["rev-parse", "--show-toplevel"])?;
+    let repo_root = PathBuf::from(root_str);
+    let raw = git_stdout(&repo_root, &["worktree", "list", "--porcelain"])?;
+    let mut active = Vec::new();
+    let mut cur_path = String::new();
+    for line in raw.lines() {
+        if let Some(p) = line.strip_prefix("worktree ") {
+            cur_path = p.trim().to_string();
+        } else if let Some(b) = line.strip_prefix("branch refs/heads/") {
+            if b.starts_with("hq-sub/") {
+                active.push(format!("- `{b}` -> `{cur_path}`"));
+            }
+        }
+    }
+    if active.is_empty() {
+        Ok("Không có temporary worktree `hq-sub/*` nào đang mở.".to_string())
+    } else {
+        Ok(format!("Active HQ Swarm worktrees:\n{}", active.join("\n")))
+    }
+}
+
+/// Commit any uncommitted edits inside an isolated `hq-sub/*` worktree, merge it cleanly
+/// back into the main repository branch, and remove the temporary worktree + branch.
+pub fn merge_and_cleanup_branch(cwd: &Path, branch: &str) -> Result<String, String> {
+    let clean_branch = branch.trim();
+    if !clean_branch.starts_with("hq-sub/")
+        || clean_branch.contains("..")
+        || clean_branch.contains(' ')
+    {
+        return Err(format!(
+            "Refusing to merge non-swarm branch '{clean_branch}'. Only `hq-sub/*` branches are eligible."
+        ));
+    }
+    let root_str = git_stdout(cwd, &["rev-parse", "--show-toplevel"])?;
+    let repo_root = PathBuf::from(root_str);
+
+    // Find the worktree path bound to `clean_branch`
+    let raw = git_stdout(&repo_root, &["worktree", "list", "--porcelain"])?;
+    let mut wt_path: Option<PathBuf> = None;
+    let mut cur_path = String::new();
+    for line in raw.lines() {
+        if let Some(p) = line.strip_prefix("worktree ") {
+            cur_path = p.trim().to_string();
+        } else if let Some(b) = line.strip_prefix("branch refs/heads/") {
+            if b.trim() == clean_branch && !cur_path.is_empty() {
+                wt_path = Some(PathBuf::from(&cur_path));
+            }
+        }
+    }
+
+    if let Some(ref wp) = wt_path {
+        let wt_status = git_stdout(wp, &["status", "-s"]).unwrap_or_default();
+        if !wt_status.trim().is_empty() {
+            git_stdout(wp, &["add", "-A"])?;
+            git_stdout(wp, &["commit", "-m", &format!("hq-swarm: {clean_branch}")])?;
+        }
+    }
+
+    let merge_out = git_stdout(&repo_root, &["merge", "--no-ff", clean_branch, "-m", &format!("Merge {clean_branch}")])?;
+
+    if let Some(ref wp) = wt_path {
+        let _ = git_stdout(&repo_root, &["worktree", "remove", "--force", &wp.display().to_string()]);
+    }
+    let _ = git_stdout(&repo_root, &["branch", "-d", clean_branch]);
+    Ok(format!(
+        "Merged `{clean_branch}` cleanly into `{}` and cleaned up temporary worktree.\n{merge_out}",
+        repo_root.display()
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,19 +214,18 @@ mod tests {
         assert!(s1.contains("auto-cleaned"));
         assert!(!wt1.worktree_path.exists());
 
-        // Dirty worktree preserves changes without touching main repo
+        // Dirty worktree preserves changes without touching main repo, and merges cleanly when requested
         let wt2 = create_isolated_worktree(&repo, "implementer").expect("wt2");
         fs::write(wt2.worktree_path.join("a.txt"), "modified\n").unwrap();
         let s2 = summarize_and_maybe_cleanup(&wt2);
         assert!(s2.contains("Changes preserved safely"));
         assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "hello\n");
 
-        // Cleanup test artifacts
-        let _ = git_stdout(
-            &wt2.repo_root,
-            &["worktree", "remove", "--force", &wt2.worktree_path.display().to_string()],
-        );
-        let _ = git_stdout(&wt2.repo_root, &["branch", "-D", &wt2.branch]);
+        let merged = merge_and_cleanup_branch(&repo, &wt2.branch).expect("merge_and_cleanup_branch");
+        assert!(merged.contains("Merged"));
+        assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "modified\n");
+        assert!(!wt2.worktree_path.exists());
+
         std::env::remove_var("AGENT_COMMAND_STATE_DIR");
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -6,6 +6,7 @@ mod bridge;
 mod browser;
 mod checkpoint;
 mod code_intel;
+mod cognitive_router;
 mod config;
 mod context_compact;
 mod data_lab;
@@ -13,6 +14,7 @@ mod design_studio;
 mod desktop;
 mod docs;
 mod edit_engine;
+mod fleet_tool;
 mod mcp;
 mod media;
 mod memory_engine;
@@ -24,6 +26,7 @@ mod process_mgr;
 mod providers;
 mod py_kernel;
 mod py_worker;
+mod reflector;
 mod reports;
 mod review_engine;
 mod scheduler;
@@ -31,6 +34,7 @@ mod security;
 mod skills;
 mod storage;
 mod subagent;
+mod swarm;
 mod token_opt;
 mod tools;
 mod ui_audit;
@@ -434,8 +438,11 @@ mod tests {
             .expect("repomap");
         assert!(rm.contains("RepoMap"));
 
-        // 4. Builtin tool count is 35 (11 Core Always-On + 24 On-Demand across Toolsets incl. aios_control, design_studio, office_studio, verify_project, network_ops)
-        assert_eq!(tools::builtin_tool_defs().len(), 35);
+        // 4. Builtin tool count is 37 (11 Core Always-On + 26 On-Demand across Toolsets incl. delegate_swarm, fleet_control, aios_control, design_studio, office_studio, verify_project, network_ops)
+        let defs = tools::builtin_tool_defs();
+        assert_eq!(defs.len(), 37);
+        assert!(defs.iter().any(|t| t.name == "delegate_swarm"));
+        assert!(defs.iter().any(|t| t.name == "fleet_control"));
         assert!(skills::find_skill("hq-aios-pro").is_some());
         for s in [
             "restate-task",
@@ -898,6 +905,91 @@ mod tests {
         );
         assert!(filtered.iter().any(|t| t.name == "mcp__hq_studio_vault__tool_0"));
         assert!(!filtered.iter().any(|t| t.name.starts_with("plugin__")));
+
+        // 2b. Even when 16 AI-OS MCP tools are also registered (total MCP = 21 > 12),
+        // compact `mcp__hq_studio_vault__*` tools MUST stay always-on on normal prompts,
+        // while `mcp__hq_studio_aios__*` activates on-demand via `automation`.
+        for i in 0..16 {
+            all_tools.push(providers::LlmToolDef {
+                name: format!("mcp__hq_studio_aios__tool_{i}"),
+                description: "aios mcp".to_string(),
+                parameters: json!({"type": "object", "properties": {}}),
+            });
+        }
+        let normal_groups = token_opt::detect_intent_groups("dùng hono viết API healthcheck");
+        let normal_filtered = token_opt::filter_tools_for_groups(&all_tools, &normal_groups);
+        assert!(
+            normal_filtered.iter().any(|t| t.name == "mcp__hq_studio_vault__tool_0"),
+            "vault MCP tools must remain always-on even when total MCP count > 12"
+        );
+        assert!(
+            !normal_filtered.iter().any(|t| t.name == "mcp__hq_studio_aios__tool_0"),
+            "AI-OS MCP tools should stay deferred when automation intent is absent"
+        );
+        let aios_groups = token_opt::detect_intent_groups("[AI-OS PRO | task=TASK-1] dùng hono");
+        let aios_filtered = token_opt::filter_tools_for_groups(&all_tools, &aios_groups);
+        assert!(aios_filtered.iter().any(|t| t.name == "mcp__hq_studio_aios__tool_0"));
+        assert!(aios_filtered.iter().any(|t| t.name == "mcp__hq_studio_vault__tool_0"));
+
+        // 2c. Skill Router matches `repo-<slug>` directly even when user omits `repo-` prefix
+        let mock_skills = vec![
+            skills::SkillInfo {
+                name: "repo-hono".to_string(),
+                description: "Kho Repo [backend-api]: Fast web framework".to_string(),
+                source: "vault".to_string(),
+                path: "/tmp/repo-hono/SKILL.md".to_string(),
+                editable: true,
+            },
+            skills::SkillInfo {
+                name: "repo-fd".to_string(),
+                description: "Kho Repo [tools-cli]: Fast find alternative".to_string(),
+                source: "vault".to_string(),
+                path: "/tmp/repo-fd/SKILL.md".to_string(),
+                editable: true,
+            },
+        ];
+        let routed_hono = skills::route_relevant_skills("dùng hono viết router", &mock_skills, 5);
+        assert!(
+            routed_hono.iter().any(|(s, sc)| s.name == "repo-hono" && *sc >= 40),
+            "repo-hono should route with playbook-injection score >= 40: {:?}",
+            routed_hono
+        );
+        let routed_fd = skills::route_relevant_skills("dùng fd để tìm file", &mock_skills, 5);
+        assert!(
+            routed_fd.iter().any(|(s, sc)| s.name == "repo-fd" && *sc >= 40),
+            "short repo-fd should route on whole-word match: {:?}",
+            routed_fd
+        );
+
+        // 2d. Goal-only intent routing (WITHOUT naming the repo/skill) matches bilingual domain skills
+        let goal_skills = vec![
+            skills::SkillInfo {
+                name: "repo-google-maps-scrapper".to_string(),
+                description: "Kho Repo [scraping-data]: Scrape Google Maps places".to_string(),
+                source: "vault".to_string(),
+                path: "/tmp/repo-google-maps-scrapper/SKILL.md".to_string(),
+                editable: true,
+            },
+            skills::SkillInfo {
+                name: "repo-drawio-skill".to_string(),
+                description: "Kho Repo [ai-agents]: Draw diagrams".to_string(),
+                source: "vault".to_string(),
+                path: "/tmp/repo-drawio-skill/SKILL.md".to_string(),
+                editable: true,
+            },
+        ];
+        let routed_maps = skills::route_relevant_skills("cào dữ liệu quán cafe trên google maps ở Hà Nội", &goal_skills, 5);
+        assert!(
+            routed_maps.iter().any(|(s, sc)| s.name == "repo-google-maps-scrapper" && *sc >= 40),
+            "goal-only prompt should auto-route google-maps-scrapper: {:?}",
+            routed_maps
+        );
+        let routed_diag = skills::route_relevant_skills("vẽ sơ đồ kiến trúc hệ thống microservice", &goal_skills, 5);
+        assert!(
+            routed_diag.iter().any(|(s, sc)| s.name == "repo-drawio-skill" && *sc >= 40),
+            "goal-only prompt should auto-route drawio-skill: {:?}",
+            routed_diag
+        );
 
         // 3. Flexible arg coercion & planner string step_index + list_steps alias
         assert_eq!(tools::arg_u64(&json!({"step_index": "2"}), &["step_index"]), Some(2));

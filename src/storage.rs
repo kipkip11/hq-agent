@@ -100,6 +100,16 @@ pub struct DecisionRecord {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserProfileRecord {
+    pub key: String,
+    pub category: String, // "language" | "stack" | "style" | "workflow" | "rule"
+    pub value: String,
+    pub confidence: f64,
+    pub hits: i64,
+    pub updated_at: String,
+}
+
 pub struct Storage {
     conn: Mutex<Connection>,
 }
@@ -197,7 +207,15 @@ impl Storage {
                 reason TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS idx_decisions_session ON autonomous_decisions(session_id, id DESC);",
+            CREATE INDEX IF NOT EXISTS idx_decisions_session ON autonomous_decisions(session_id, id DESC);
+            CREATE TABLE IF NOT EXISTS user_profile (
+                key TEXT PRIMARY KEY,
+                category TEXT NOT NULL DEFAULT 'style',
+                value TEXT NOT NULL,
+                confidence REAL NOT NULL DEFAULT 0.70,
+                hits INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL
+            );",
         )
         .map_err(|e| format!("init schema failed: {e}"))?;
         let _ = conn.execute_batch(
@@ -1090,5 +1108,77 @@ impl Storage {
             };
         }
         Ok(out)
+    }
+
+    /// Upsert a learned user preference / persona trait (Hermes Honcho-style user modeling).
+    /// Repeated observations smoothly raise `confidence` toward 1.0 and increment `hits`.
+    pub fn upsert_user_profile(
+        &self,
+        key: &str,
+        category: &str,
+        value: &str,
+        confidence: f64,
+    ) -> Result<(), String> {
+        let k = key.trim();
+        let v = value.trim();
+        if k.is_empty() || v.is_empty() {
+            return Ok(());
+        }
+        let cat = if category.trim().is_empty() {
+            "style"
+        } else {
+            category.trim()
+        };
+        let conf = confidence.clamp(0.1, 1.0);
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().map_err(|e| format!("db lock: {e}"))?;
+        conn.execute(
+            "INSERT INTO user_profile (key, category, value, confidence, hits, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5)
+             ON CONFLICT(key) DO UPDATE SET
+               category = excluded.category,
+               value = excluded.value,
+               hits = user_profile.hits + 1,
+               confidence = MIN(1.0, MAX(user_profile.confidence, excluded.confidence) + 0.05),
+               updated_at = excluded.updated_at",
+            params![k, cat, v, conf, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_user_profile(&self, limit: usize) -> Result<Vec<UserProfileRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| format!("db lock: {e}"))?;
+        let lim = limit.clamp(1, 50) as i64;
+        let mut stmt = conn
+            .prepare(
+                "SELECT key, category, value, confidence, hits, updated_at
+                 FROM user_profile
+                 ORDER BY confidence DESC, hits DESC, updated_at DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![lim], |r| {
+                Ok(UserProfileRecord {
+                    key: r.get(0)?,
+                    category: r.get(1)?,
+                    value: r.get(2)?,
+                    confidence: r.get(3)?,
+                    hits: r.get(4)?,
+                    updated_at: r.get(5)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(rows.flatten().collect())
+    }
+
+    #[allow(dead_code)]
+    pub fn delete_user_profile(&self, key: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| format!("db lock: {e}"))?;
+        let changed = conn
+            .execute("DELETE FROM user_profile WHERE key = ?1", params![key.trim()])
+            .map_err(|e| e.to_string())?;
+        Ok(changed > 0)
     }
 }

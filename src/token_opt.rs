@@ -86,15 +86,17 @@ pub const TOOL_GROUPS: &[ToolGroupSpec] = &[
         keywords: &[
             "skill", "plugin", "soul", "checkpoint", "rollback", "khôi phục", "bảo mật", "security",
             "session_search", "lịch sử", "nhớ lại", "tự học", "hub", "ponytail", "superpowers", "matt pocock",
+            "repo", "kho repo", "vault", "github repo",
         ],
     },
     ToolGroupSpec {
         id: "automation",
-        summary: "AI-OS PRO Orchestrator (Task State Machine, Event/DLQ, SHA-256 Evidence, QC Gate, Budget/Usage Reports, Error Log, Skill Proposals, Backup/Verify), Persistent SQLite Task Planner, Cron Scheduler (24/7 jobs), & 6-Role Subagent delegation",
-        tools: &["aios_control", "task_planner", "schedule_task", "delegate_task"],
+        summary: "AI-OS PRO Orchestrator, Persistent SQLite Task Planner, Cron Scheduler (24/7 jobs), 6-Role Subagent delegation, Parallel Swarm (delegate_swarm) & Multi-Machine Fleet/Omni Commander (fleet_control)",
+        tools: &["aios_control", "task_planner", "schedule_task", "delegate_task", "delegate_swarm", "fleet_control"],
         keywords: &[
             "kế hoạch", "plan", "planner", "cron", "lịch", "định kỳ", "schedule", "subagent",
-            "delegate", "chia việc", "song song", "hẹn giờ", "ai-os", "aios", "qc gate", "evidence",
+            "delegate", "chia việc", "song song", "swarm", "parallel", "fan-out", "fleet", "đa máy",
+            "windows", "ubuntu", "admin-pc", "remote", "omni", "/goal", "hẹn giờ", "ai-os", "aios", "qc gate", "evidence",
             "bằng chứng", "ngân sách", "budget", "proposal", "nghiệm thu", "state machine", "dlq",
             "backup", "dead letter", "usage report", "báo cáo token",
         ],
@@ -162,16 +164,27 @@ pub fn filter_tools_for_groups(
         }
     }
     let include_all = active_groups.contains("all");
-    let mcp_count = all_tools
+    let other_mcp_count = all_tools
         .iter()
-        .filter(|t| t.name.starts_with("mcp__"))
+        .filter(|t| {
+            t.name.starts_with("mcp__")
+                && !t.name.starts_with("mcp__hq_studio_vault__")
+                && !t.name.starts_with("mcp__hq_studio_aios__")
+        })
         .count();
     let plugin_count = all_tools
         .iter()
         .filter(|t| t.name.starts_with("plugin__"))
         .count();
 
-    let include_mcp = include_all || mcp_count <= 12 || active_groups.contains("skills_plugins");
+    // Always keep compact HQ Studio Vault tools (5 tools: repo_list_assigned, repo_search,
+    // repo_read_file, vault_list_plugins, vault_run_plugin) available on every turn so agents
+    // never lose Repo Vault visibility when additional MCP servers (e.g. 16-tool AI-OS) are enabled.
+    let include_aios_mcp = include_all
+        || active_groups.contains("automation")
+        || active_groups.contains("skills_plugins");
+    let include_other_mcp =
+        include_all || other_mcp_count <= 12 || active_groups.contains("skills_plugins");
     let include_plugins = if include_all {
         plugin_count <= 8
     } else {
@@ -184,8 +197,14 @@ pub fn filter_tools_for_groups(
             if t.name.starts_with("plugin__") {
                 return include_plugins;
             }
+            if t.name.starts_with("mcp__hq_studio_vault__") {
+                return true;
+            }
+            if t.name.starts_with("mcp__hq_studio_aios__") {
+                return include_aios_mcp;
+            }
             if t.name.starts_with("mcp__") {
-                return include_mcp;
+                return include_other_mcp;
             }
             include_all || allowed.contains(t.name.as_str())
         })
