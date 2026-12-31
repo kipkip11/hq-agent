@@ -990,7 +990,7 @@ impl AcpServer {
                             &retry_wire,
                             &active_tools,
                             cfg.temperature,
-                            cfg.max_tokens,
+                            eff_max_tokens,
                             ov_tx,
                         )
                         .await;
@@ -1055,7 +1055,7 @@ impl AcpServer {
                             &fb_wire,
                             &active_tools,
                             cfg.temperature,
-                            cfg.max_tokens,
+                            eff_max_tokens,
                             fb_tx,
                         )
                         .await;
@@ -1162,10 +1162,8 @@ impl AcpServer {
                     continue;
                 }
 
-                // v6.0/v6.6 Logic-Driven Autonomy & Action-First Guard:
-                // Catches both (a) 0 tools called + passive refusal AND (b) mid-run unnecessary
-                // "should I proceed / A or B?" questions (skipped when Tier 3 blocked or secret needed).
-                if autonomy_nudges < cfg.autonomy.max_autonomy_nudges.clamp(0, 6)
+                // v7.4.0 Action-First Guard (capped at 1 nudge; NEVER suppresses legitimate user questions):
+                if autonomy_nudges < cfg.autonomy.max_autonomy_nudges.clamp(0, 1)
                     && _step + 1 < max_turns
                 {
                     if let Some(kind) = autonomy::needs_autonomy_nudge(
@@ -1307,7 +1305,7 @@ impl AcpServer {
                             content: format!(
                                 "[Plan-Completion Guard {}/{}] Kế hoạch bạn đang thực hiện vẫn còn bước chưa hoàn tất: {}. Hãy tiếp tục thực thi các bước còn lại và cập nhật trạng thái bằng `task_planner` trước khi kết thúc.",
                                 plan_nudges,
-                                cfg.autonomy.max_plan_nudges,
+                                eff_max_plan_nudges,
                                 remaining_desc.join(" | ")
                             ),
                             images: Vec::new(),
@@ -1359,6 +1357,71 @@ impl AcpServer {
             }
 
             empty_retries_in_streak = 0;
+
+            // v7.4.0 Explicit `ask_user` Immediate Turn-Release (Hermes/Antigravity parity):
+            // If the LLM calls `ask_user`, stream the formatted question/options directly to the UI
+            // and IMMEDIATELY end the turn (`end_turn`) so the user can reply right away without waiting!
+            if let Some(ask_tc) = turn.tool_calls.iter().find(|tc| tc.name == "ask_user") {
+                let prompt_md = tools::format_ask_user_prompt(&ask_tc.arguments);
+                let needs_stream = !prompt_md.is_empty() && !turn.text.contains(&prompt_md);
+                if needs_stream {
+                    let prefix = if turn.text.trim().is_empty() { "" } else { "\n\n" };
+                    let chunk = format!("{prefix}{prompt_md}");
+                    self.send_session_update(
+                        session_id,
+                        json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": chunk }
+                        }),
+                    );
+                    let _ = self.storage.append_message(
+                        session_id,
+                        "tool",
+                        "Question delivered to user; waiting for user reply.",
+                        None,
+                        None,
+                        Some(&ask_tc.id),
+                        Some("ask_user"),
+                    );
+                    let _ = self.storage.append_message(
+                        session_id,
+                        "assistant",
+                        &prompt_md,
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                    last_assistant_reply = prompt_md;
+                } else {
+                    let _ = self.storage.append_message(
+                        session_id,
+                        "tool",
+                        "Question delivered to user; waiting for user reply.",
+                        None,
+                        None,
+                        Some(&ask_tc.id),
+                        Some("ask_user"),
+                    );
+                }
+                memory_engine::record_turn_episode(
+                    &self.storage,
+                    session_id,
+                    &cwd,
+                    &active_provider.id,
+                    &active_model,
+                    user_prompt,
+                    &turn_actions,
+                    &turn_files,
+                    &last_assistant_reply,
+                );
+                self.session_last_models
+                    .lock()
+                    .await
+                    .insert(session_id.to_string(), format!("{}::{}", active_provider.id, active_model));
+                return Ok(("end_turn".to_string(), total_usage));
+            }
+
             let mut plugins_mutated = false;
             let mut toolsets_mutated = false;
             let mut pending_vision_images = Vec::new();
@@ -2243,7 +2306,7 @@ pub(crate) fn is_verification_tool_call(tool_name: &str, args: &Value) -> bool {
         "design_studio" => args
             .get("action")
             .and_then(|v| v.as_str())
-            .map(|a| matches!(a.to_lowercase().as_str(), "audit_accessibility" | "render_preview"))
+            .map(|a| matches!(a.to_lowercase().as_str(), "audit_accessibility" | "render_preview" | "export_svg_asset"))
             .unwrap_or(false),
         _ => false,
     }

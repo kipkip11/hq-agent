@@ -120,16 +120,21 @@ pub fn is_openai_reasoning_model(model: &str) -> bool {
         || tail.starts_with("gpt-5")
 }
 
+/// Per-request TTFB timeout and per-chunk SSE idle timeout (prevents infinite hangs on stalled proxies).
+pub const LLM_TTFB_TIMEOUT_SECS: u64 = 75;
+pub const LLM_STREAM_CHUNK_TIMEOUT_SECS: u64 = 45;
+
 /// Detect small, free, local, or lightweight models that benefit from compact action-first guidance.
 pub fn is_compact_or_weak_model(model: &str) -> bool {
     let low = model.trim().to_lowercase();
-    let tail = low.rsplit(|c| c == '/' || c == ':').next().unwrap_or(&low);
-    tail == "ai"
-        || tail == "ai2"
-        || low.contains(":free")
+    let is_mini = low.contains("-mini")
+        || low.contains("_mini")
+        || low.contains(" mini")
+        || (low.ends_with("mini") && !low.contains("gemini"));
+    low.contains(":free")
         || low.contains("-free")
         || low.contains("free ")
-        || low.contains("mini")
+        || is_mini
         || low.contains("flash-lite")
         || low.contains("nano")
         || low.contains("haiku")
@@ -583,5 +588,11 @@ mod tests {
         set_reasoning_effort("");
         assert_eq!(current_reasoning_effort(), "");
         assert_eq!(reasoning_budget_tokens(""), None);
+
+        assert!(!is_compact_or_weak_model("AI"));
+        assert!(!is_compact_or_weak_model("switch-google::AI"));
+        assert!(!is_compact_or_weak_model("gemini-2.5-pro"));
+        assert!(is_compact_or_weak_model("qwen2.5-coder:14b"));
+        assert!(is_compact_or_weak_model("gpt-4.1-mini"));
     }
 }

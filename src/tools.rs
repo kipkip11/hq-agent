@@ -235,6 +235,19 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
             }),
         },
         LlmToolDef {
+            name: "ask_user".to_string(),
+            description: "Ask the user a concise clarifying question or present explicit options and IMMEDIATELY end the current turn so the user can reply. Use ONLY when genuine user choice, preference, confirmation, or missing secret is needed.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "question": { "type": "string", "description": "Clear, concise question for the user" },
+                    "options": { "type": "array", "items": { "type": "string" }, "description": "Optional list of choices for the user to pick from" },
+                    "context": { "type": "string", "description": "Optional brief context explaining why the decision is needed" }
+                },
+                "required": ["question"]
+            }),
+        },
+        LlmToolDef {
             name: "memory_read".to_string(),
             description: "Read saved long-term memory facts AND auto-recorded cross-session/cross-model work episodes (FTS5 search) from HQ Agent persistent SQLite store.".to_string(),
             parameters: json!({
@@ -1032,6 +1045,7 @@ pub async fn execute_tool(
         "chat_bridge" => bridge::exec_chat_bridge(args, http).await,
         "web_search" => desktop::exec_web_search(args, http).await,
         "web_fetch" => exec_web_fetch(args, cwd, http).await,
+        "ask_user" => Ok(format_ask_user_prompt(args)),
         "memory_read" => exec_memory_read(args, storage),
         "memory_write" => exec_memory_write(args, storage),
         "session_search" => exec_session_search(args, storage),
@@ -1710,6 +1724,45 @@ fn strip_html(html: &str) -> String {
         s = re.replace_all(&s, "\n\n").to_string();
     }
     s.trim().to_string()
+}
+
+pub fn format_ask_user_prompt(args: &Value) -> String {
+    let q = args
+        .get("question")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let ctx = args
+        .get("context")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let opts: Vec<String> = args
+        .get("options")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut out = String::new();
+    if !ctx.is_empty() {
+        out.push_str(ctx);
+        out.push_str("\n\n");
+    }
+    if !q.is_empty() {
+        out.push_str(q);
+    }
+    if !opts.is_empty() {
+        out.push('\n');
+        for (i, opt) in opts.iter().enumerate() {
+            out.push_str(&format!("\n{}. {}", i + 1, opt));
+        }
+    }
+    out.trim().to_string()
 }
 
 fn exec_memory_read(args: &Value, storage: &Storage) -> Result<String, String> {

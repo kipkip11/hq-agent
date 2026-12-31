@@ -866,6 +866,7 @@ impl LoopDetector {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NudgeKind {
     ActionFirst,
+    #[allow(dead_code)]
     AskUserDeflection,
 }
 
@@ -946,48 +947,12 @@ pub fn needs_autonomy_nudge(
         }
     }
 
-    // 2. Autonomy Ask-User Guard (works even after tools_called > 0!)
-    if policy.mode == AutonomyMode::Autonomous && policy.auto_resolve_ambiguity {
-        const ASK_USER_PATTERNS: &[&str] = &[
-            "bạn muốn tôi",
-            "bạn có muốn tôi",
-            "bạn có muốn",
-            "bạn thích phương án",
-            "chọn phương án",
-            "phương án a hay b",
-            "phương án 1 hay 2",
-            "xác nhận trước khi",
-            "hãy xác nhận",
-            "vui lòng xác nhận",
-            "bạn xác nhận",
-            "đồng ý để tôi",
-            "xin ý kiến bạn",
-            "cho tôi biết bạn muốn",
-            "bạn muốn mình",
-            "bạn muốn tiếp tục",
-            "có tiếp tục không",
-            "tôi có nên tiếp tục",
-            "tôi nên làm gì",
-            "bạn cần tôi",
-            "xác nhận giúp tôi",
-            "chọn 1 trong",
-            "should i proceed",
-            "shall i continue",
-            "would you like to continue",
-            "do you want to proceed",
-            "would you like me to",
-            "do you want me to",
-            "please confirm before",
-            "which option do you prefer",
-            "let me know which",
-            "let me know how you'd like",
-            "waiting for your approval",
-            "awaiting your confirmation",
-        ];
-        if ASK_USER_PATTERNS.iter().any(|p| reply_low.contains(p)) {
-            return Some(NudgeKind::AskUserDeflection);
-        }
-    }
+    // 2. Autonomy Ask-User Guard (v7.4.0 Hermes/Harness parity):
+    // NEVER hijack or suppress a reply that has ALREADY streamed a question to the user
+    // (especially after tools_called > 0, e.g. "Bạn muốn mình chỉnh tiếp theo hướng nào?").
+    // Blocking end_turn after streaming a question traps the UI in `running` forever so the
+    // user cannot answer! Only `ActionFirst` (0 tools + passive refusal) nudges once.
+    let _ = policy;
 
     None
 }
@@ -1114,15 +1079,26 @@ mod tests {
     }
 
     #[test]
-    fn autonomy_nudge_catches_mid_run_questions_but_allows_secret_or_tier3() {
+    fn autonomy_nudge_releases_user_questions_and_catches_zero_tool_deflection() {
         let pol = AutonomyPolicy::default();
+        // v7.4.0: Questions streamed to the user MUST end the turn immediately so the user can reply!
+        assert_eq!(
+            needs_autonomy_nudge(
+                "Thiết kế background Tết 2026",
+                "Bạn muốn mình chỉnh tiếp theo hướng nào?\n1. Bản không chữ\n2. Bản dọc",
+                4,
+                &pol,
+                false
+            ),
+            None
+        );
         assert_eq!(
             needs_autonomy_nudge("Tối ưu cache", "Tôi đã đọc code. Bạn muốn tôi chọn phương án A hay B?", 2, &pol, false),
-            Some(NudgeKind::AskUserDeflection)
+            None
         );
         assert_eq!(
             needs_autonomy_nudge("Sửa lỗi", "Vui lòng xác nhận trước khi tôi sửa file này.", 1, &pol, false),
-            Some(NudgeKind::AskUserDeflection)
+            None
         );
         // Allowed when requesting API key / secret
         assert_eq!(
@@ -1134,19 +1110,10 @@ mod tests {
             needs_autonomy_nudge("Xóa file", "Lệnh bị chặn cứng bởi Tier 3, bạn muốn tôi làm gì tiếp?", 1, &pol, true),
             None
         );
-        // ActionFirst when 0 tools called
+        // ActionFirst STILL catches 0-tool passive deflection on actionable tasks
         assert_eq!(
             needs_autonomy_nudge("Kiểm tra lỗi localhost:8765", "Bạn hãy chạy lệnh curl để xem.", 0, &pol, false),
             Some(NudgeKind::ActionFirst)
-        );
-        // Extra Vietnamese/English continue-prompt deflections
-        assert_eq!(
-            needs_autonomy_nudge("Sửa bug UI", "Đã kiểm tra xong file index.html. Bạn muốn tiếp tục không?", 3, &pol, false),
-            Some(NudgeKind::AskUserDeflection)
-        );
-        assert_eq!(
-            needs_autonomy_nudge("Fix build", "I found 2 warnings. Would you like to continue?", 2, &pol, false),
-            Some(NudgeKind::AskUserDeflection)
         );
     }
 

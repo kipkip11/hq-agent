@@ -225,9 +225,19 @@ pub async fn stream_chat(
         req.send()
     };
 
-    let mut resp = send_once(&payload)
-        .await
-        .map_err(|e| format!("Request to {url} failed: {e}"))?;
+    let mut resp = tokio::time::timeout(
+        std::time::Duration::from_secs(crate::providers::LLM_TTFB_TIMEOUT_SECS),
+        send_once(&payload),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "Request timeout ({}s) waiting for initial response from {}",
+            crate::providers::LLM_TTFB_TIMEOUT_SECS,
+            url
+        )
+    })?
+    .map_err(|e| format!("Request to {url} failed: {e}"))?;
     let mut status = resp.status();
 
     // v5.6 Universal Wire Compatibility Retry on HTTP 400 (reasoning/proxy parameter quirks):
@@ -264,9 +274,19 @@ pub async fn stream_chat(
         }
         if changed {
             payload = adapted;
-            resp = send_once(&payload)
-                .await
-                .map_err(|e| format!("Retry request to {url} failed: {e}"))?;
+            resp = tokio::time::timeout(
+                std::time::Duration::from_secs(crate::providers::LLM_TTFB_TIMEOUT_SECS),
+                send_once(&payload),
+            )
+            .await
+            .map_err(|_| {
+                format!(
+                    "Retry request timeout ({}s) from {}",
+                    crate::providers::LLM_TTFB_TIMEOUT_SECS,
+                    url
+                )
+            })?
+            .map_err(|e| format!("Retry request to {url} failed: {e}"))?;
             status = resp.status();
         } else {
             return Err(format!(
@@ -359,7 +379,32 @@ pub async fn stream_chat(
     let mut result = LlmTurnResult::default();
     let mut partial_tools: BTreeMap<usize, PartialToolCall> = BTreeMap::new();
 
-    while let Some(chunk_res) = stream.next().await {
+    loop {
+        let next_item = match tokio::time::timeout(
+            std::time::Duration::from_secs(crate::providers::LLM_STREAM_CHUNK_TIMEOUT_SECS),
+            stream.next(),
+        )
+        .await
+        {
+            Ok(Some(item)) => item,
+            Ok(None) => break,
+            Err(_) => {
+                // If we already received substantial text or tool calls before the proxy stalled on EOF,
+                // return what we have cleanly instead of hanging forever; otherwise surface timeout for failover!
+                if !result.text.trim().is_empty() || !partial_tools.is_empty() || !result.tool_calls.is_empty() {
+                    if result.finish_reason.is_empty() {
+                        result.finish_reason = "stream_idle_eof".to_string();
+                    }
+                    break;
+                }
+                return Err(format!(
+                    "Stream read error: timed out after {}s with no SSE chunk from {}",
+                    crate::providers::LLM_STREAM_CHUNK_TIMEOUT_SECS,
+                    provider.name
+                ));
+            }
+        };
+        let chunk_res = next_item;
         let chunk = match chunk_res {
             Ok(c) => c,
             Err(e) => {

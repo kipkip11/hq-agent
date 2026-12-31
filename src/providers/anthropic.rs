@@ -256,9 +256,18 @@ pub async fn stream_chat(
         req.send()
     };
 
-    let mut resp = send_anth(&payload)
-        .await
-        .map_err(|e| format!("Anthropic request failed: {e}"))?;
+    let mut resp = tokio::time::timeout(
+        std::time::Duration::from_secs(crate::providers::LLM_TTFB_TIMEOUT_SECS),
+        send_anth(&payload),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "Anthropic request timed out after {}s",
+            crate::providers::LLM_TTFB_TIMEOUT_SECS
+        )
+    })?
+    .map_err(|e| format!("Anthropic request failed: {e}"))?;
     let mut status = resp.status();
     if status.as_u16() == 400 {
         let body = resp.text().await.unwrap_or_default();
@@ -282,9 +291,18 @@ pub async fn stream_chat(
                     }
                 }
             }
-            resp = send_anth(&adapted)
-                .await
-                .map_err(|e| format!("Anthropic retry failed: {e}"))?;
+            resp = tokio::time::timeout(
+                std::time::Duration::from_secs(crate::providers::LLM_TTFB_TIMEOUT_SECS),
+                send_anth(&adapted),
+            )
+            .await
+            .map_err(|_| {
+                format!(
+                    "Anthropic retry timed out after {}s",
+                    crate::providers::LLM_TTFB_TIMEOUT_SECS
+                )
+            })?
+            .map_err(|e| format!("Anthropic retry failed: {e}"))?;
             status = resp.status();
         } else {
             return Err(format!(
@@ -309,7 +327,25 @@ pub async fn stream_chat(
     let mut result = LlmTurnResult::default();
     let mut partial_tools: BTreeMap<usize, PartialAnthropicTool> = BTreeMap::new();
 
-    while let Some(chunk_res) = stream.next().await {
+    loop {
+        let chunk_res = match tokio::time::timeout(
+            std::time::Duration::from_secs(crate::providers::LLM_STREAM_CHUNK_TIMEOUT_SECS),
+            stream.next(),
+        )
+        .await
+        {
+            Ok(Some(item)) => item,
+            Ok(None) => break,
+            Err(_) => {
+                if !result.text.trim().is_empty() || !partial_tools.is_empty() || !result.tool_calls.is_empty() {
+                    break;
+                }
+                return Err(format!(
+                    "Anthropic stream read error: timed out after {}s with no SSE chunk",
+                    crate::providers::LLM_STREAM_CHUNK_TIMEOUT_SECS
+                ));
+            }
+        };
         let chunk = chunk_res.map_err(|e| format!("Anthropic stream error: {e}"))?;
         line_buf.push_str(&String::from_utf8_lossy(&chunk));
 

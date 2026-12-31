@@ -167,10 +167,18 @@ pub async fn stream_chat(
         }
     }
 
-    let mut resp = req
-        .send()
-        .await
-        .map_err(|e| format!("Gemini request failed: {e}"))?;
+    let mut resp = tokio::time::timeout(
+        std::time::Duration::from_secs(crate::providers::LLM_TTFB_TIMEOUT_SECS),
+        req.send(),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "Gemini request timed out after {}s",
+            crate::providers::LLM_TTFB_TIMEOUT_SECS
+        )
+    })?
+    .map_err(|e| format!("Gemini request failed: {e}"))?;
     let mut status = resp.status();
     if status.as_u16() == 400 && payload.pointer("/generationConfig/thinkingConfig").is_some() {
         let _ = resp.text().await;
@@ -183,10 +191,18 @@ pub async fn stream_chat(
                 retry_req = retry_req.header(k.trim(), v.trim());
             }
         }
-        resp = retry_req
-            .send()
-            .await
-            .map_err(|e| format!("Gemini retry request failed: {e}"))?;
+        resp = tokio::time::timeout(
+            std::time::Duration::from_secs(crate::providers::LLM_TTFB_TIMEOUT_SECS),
+            retry_req.send(),
+        )
+        .await
+        .map_err(|_| {
+            format!(
+                "Gemini retry request timed out after {}s",
+                crate::providers::LLM_TTFB_TIMEOUT_SECS
+            )
+        })?
+        .map_err(|e| format!("Gemini retry request failed: {e}"))?;
         status = resp.status();
     }
     if !status.is_success() {
@@ -203,7 +219,25 @@ pub async fn stream_chat(
     let mut line_buf = String::new();
     let mut result = LlmTurnResult::default();
 
-    while let Some(chunk_res) = stream.next().await {
+    loop {
+        let chunk_res = match tokio::time::timeout(
+            std::time::Duration::from_secs(crate::providers::LLM_STREAM_CHUNK_TIMEOUT_SECS),
+            stream.next(),
+        )
+        .await
+        {
+            Ok(Some(item)) => item,
+            Ok(None) => break,
+            Err(_) => {
+                if !result.text.trim().is_empty() || !result.tool_calls.is_empty() {
+                    break;
+                }
+                return Err(format!(
+                    "Gemini stream read error: timed out after {}s with no SSE chunk",
+                    crate::providers::LLM_STREAM_CHUNK_TIMEOUT_SECS
+                ));
+            }
+        };
         let chunk = chunk_res.map_err(|e| format!("Gemini stream error: {e}"))?;
         line_buf.push_str(&String::from_utf8_lossy(&chunk));
 

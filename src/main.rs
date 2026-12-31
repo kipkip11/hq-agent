@@ -438,9 +438,10 @@ mod tests {
             .expect("repomap");
         assert!(rm.contains("RepoMap"));
 
-        // 4. Builtin tool count is 37 (11 Core Always-On + 26 On-Demand across Toolsets incl. delegate_swarm, fleet_control, aios_control, design_studio, office_studio, verify_project, network_ops)
+        // 4. Builtin tool count is 38 (12 Core Always-On incl. ask_user + 26 On-Demand across Toolsets)
         let defs = tools::builtin_tool_defs();
-        assert_eq!(defs.len(), 37);
+        assert_eq!(defs.len(), 38);
+        assert!(defs.iter().any(|t| t.name == "ask_user"));
         assert!(defs.iter().any(|t| t.name == "delegate_swarm"));
         assert!(defs.iter().any(|t| t.name == "fleet_control"));
         assert!(skills::find_skill("hq-aios-pro").is_some());
@@ -1069,7 +1070,8 @@ mod tests {
         assert!(providers::is_openai_reasoning_model("o3-mini"));
         assert!(providers::is_openai_reasoning_model("openai/gpt-5"));
         assert!(!providers::is_openai_reasoning_model("agy::gemini-4-neon-high"));
-        assert!(providers::is_compact_or_weak_model("AI"));
+        assert!(!providers::is_compact_or_weak_model("AI"));
+        assert!(!providers::is_compact_or_weak_model("gemini-2.5-pro"));
         assert!(providers::is_compact_or_weak_model("openrouter::nvidia/nemotron-3-ultra:free"));
         assert!(providers::is_compact_or_weak_model("qwen2.5-coder:14b"));
         assert!(!providers::is_compact_or_weak_model("agy::claude-opus-5-5-high"));

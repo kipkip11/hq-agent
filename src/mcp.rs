@@ -1,5 +1,6 @@
 use crate::config::McpServerConfig;
 use crate::providers::LlmToolDef;
+use futures_util::future::join_all;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::process::Stdio;
@@ -105,46 +106,88 @@ impl McpManager {
 
         let mut all_tools = Vec::new();
 
-        // Sync stdio servers
-        {
+        // Sync stdio servers — connect missing servers CONCURRENTLY outside Mutex (8s cap each)
+        let missing_stdio: Vec<McpServerConfig> = {
             let mut conns = self.stdio_conns.lock().await;
             conns.retain(|id, _| {
                 active_list
                     .iter()
                     .any(|s| &s.id == id && s.transport.eq_ignore_ascii_case("stdio"))
             });
+            active_list
+                .iter()
+                .filter(|s| {
+                    s.transport.eq_ignore_ascii_case("stdio")
+                        && !s.command.trim().is_empty()
+                        && !conns.contains_key(&s.id)
+                })
+                .cloned()
+                .collect()
+        };
+        if !missing_stdio.is_empty() {
+            let connected = join_all(missing_stdio.into_iter().map(|srv| async move {
+                let id = srv.id.clone();
+                let res = timeout(Duration::from_secs(8), Self::connect_stdio(&srv)).await;
+                (id, res)
+            }))
+            .await;
+            let mut conns = self.stdio_conns.lock().await;
+            for (id, res) in connected {
+                if let Ok(Ok(conn)) = res {
+                    conns.insert(id, conn);
+                }
+            }
+        }
+        {
+            let conns = self.stdio_conns.lock().await;
             for srv in active_list
                 .iter()
-                .filter(|s| s.transport.eq_ignore_ascii_case("stdio") && !s.command.trim().is_empty())
+                .filter(|s| s.transport.eq_ignore_ascii_case("stdio"))
             {
-                if !conns.contains_key(&srv.id) {
-                    if let Ok(conn) = Self::connect_stdio(srv).await {
-                        conns.insert(srv.id.clone(), conn);
-                    }
-                }
                 if let Some(conn) = conns.get(&srv.id) {
                     all_tools.extend(conn.tools.clone());
                 }
             }
         }
 
-        // Sync HTTP / Streamable SSE servers
-        {
+        // Sync HTTP / Streamable SSE servers — connect missing servers CONCURRENTLY outside Mutex
+        let missing_http: Vec<McpServerConfig> = {
             let mut hconns = self.http_conns.lock().await;
             hconns.retain(|id, _| {
                 active_list
                     .iter()
                     .any(|s| &s.id == id && !s.transport.eq_ignore_ascii_case("stdio"))
             });
+            active_list
+                .iter()
+                .filter(|s| {
+                    !s.transport.eq_ignore_ascii_case("stdio")
+                        && !s.url.trim().is_empty()
+                        && !hconns.contains_key(&s.id)
+                })
+                .cloned()
+                .collect()
+        };
+        if !missing_http.is_empty() {
+            let connected = join_all(missing_http.into_iter().map(|srv| async move {
+                let id = srv.id.clone();
+                let res = timeout(Duration::from_secs(8), Self::connect_http(&srv, http)).await;
+                (id, res)
+            }))
+            .await;
+            let mut hconns = self.http_conns.lock().await;
+            for (id, res) in connected {
+                if let Ok(Ok(conn)) = res {
+                    hconns.insert(id, conn);
+                }
+            }
+        }
+        {
+            let hconns = self.http_conns.lock().await;
             for srv in active_list
                 .iter()
-                .filter(|s| !s.transport.eq_ignore_ascii_case("stdio") && !s.url.trim().is_empty())
+                .filter(|s| !s.transport.eq_ignore_ascii_case("stdio"))
             {
-                if !hconns.contains_key(&srv.id) {
-                    if let Ok(conn) = Self::connect_http(srv, http).await {
-                        hconns.insert(srv.id.clone(), conn);
-                    }
-                }
                 if let Some(conn) = hconns.get(&srv.id) {
                     all_tools.extend(conn.tools.clone());
                 }
@@ -411,22 +454,36 @@ impl McpManager {
             .split_once("__")
             .ok_or_else(|| "Malformed MCP tool name".to_string())?;
 
-        // Check stdio first
+        // Check stdio first (auto-evict dead pipe connections so next call reconnects cleanly)
         {
             let mut conns = self.stdio_conns.lock().await;
             if let Some(key) = conns.keys().find(|k| safe_srv_ident(k) == safe_srv).cloned() {
-                if let Some(conn) = conns.get_mut(&key) {
-                    let res = Self::rpc_call(
-                        conn,
-                        "tools/call",
-                        json!({
-                            "name": tool_name,
-                            "arguments": arguments
-                        }),
-                        60,
+                let call_res = if let Some(conn) = conns.get_mut(&key) {
+                    Some(
+                        Self::rpc_call(
+                            conn,
+                            "tools/call",
+                            json!({
+                                "name": tool_name,
+                                "arguments": arguments
+                            }),
+                            60,
+                        )
+                        .await,
                     )
-                    .await?;
-                    return Ok(format_mcp_call_result(&res));
+                } else {
+                    None
+                };
+                if let Some(res) = call_res {
+                    match res {
+                        Ok(val) => return Ok(format_mcp_call_result(&val)),
+                        Err(e) => {
+                            if e.contains("closed stdout") || e.contains("write failed") || e.contains("read failed") {
+                                conns.remove(&key);
+                            }
+                            return Err(e);
+                        }
+                    }
                 }
             }
         }

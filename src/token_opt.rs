@@ -15,6 +15,7 @@ pub const CORE_TOOL_NAMES: &[&str] = &[
     "tool_search",
     "memory_read",
     "memory_write",
+    "ask_user",
 ];
 
 pub struct ToolGroupSpec {
@@ -45,7 +46,7 @@ pub const TOOL_GROUPS: &[ToolGroupSpec] = &[
             "giao diện", "ui ", " ux", "ui/ux", "web ", "css", "html", "frontend", "trang trắng",
             "không hiển thị", "không thấy", "lỗi hiển thị", "render", "console", "audit_page",
             "tìm trên mạng", "search web", "lên mạng", "github.com", "crawl", "scrape", "snapshot_dom",
-            "scrapling", "css selector", "cào dữ liệu", "trích xuất web",
+            "scrapling", "css selector", "cào dữ liệu", "trích xuất web", "obscura",
         ],
     },
     ToolGroupSpec {
