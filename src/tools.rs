@@ -221,13 +221,13 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
         },
         LlmToolDef {
             name: "web_fetch".to_string(),
-            description: "Fetch readable text or structured CSS-extracted data from an HTTP/HTTPS URL. Supports pure-Rust HTTP and on-demand Scrapling adaptive extractor (engine='scrapling'|'scrapling_dynamic' with CSS selector & adaptive=true; 0 MB idle RAM).".to_string(),
+            description: "Fetch readable Markdown/text or structured CSS-extracted data from an HTTP/HTTPS URL. Supports pure-Rust HTTP, Obscura headless Rust browser (engine='obscura' for JS-heavy/SPA sites with 0 MB idle RAM), and on-demand Scrapling adaptive extractor (engine='scrapling'|'scrapling_dynamic' with CSS selector & adaptive=true).".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "url": { "type": "string", "description": "HTTP or HTTPS URL to fetch" },
-                    "engine": { "type": "string", "enum": ["auto", "http", "scrapling", "scrapling_dynamic"], "description": "Extraction engine (default 'auto'; use 'scrapling' for CSS selector / adaptive extraction)" },
-                    "selector": { "type": "string", "description": "Optional CSS selector for Scrapling structured extraction (e.g. 'article h2, .price')" },
+                    "engine": { "type": "string", "enum": ["auto", "http", "obscura", "scrapling", "scrapling_dynamic"], "description": "Extraction engine (default 'auto'; use 'obscura' for JavaScript/SPA pages, 'scrapling' for adaptive CSS selector extraction)" },
+                    "selector": { "type": "string", "description": "Optional CSS selector to wait for (obscura) or extract (scrapling)" },
                     "adaptive": { "type": "boolean", "description": "Enable Scrapling adaptive selector memory to survive DOM changes (default false)" },
                     "max_chars": { "type": "integer", "description": "Maximum characters to return (default 12000)" }
                 },
@@ -1500,6 +1500,11 @@ async fn exec_web_fetch(args: &Value, cwd: &str, http: &reqwest::Client) -> Resu
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
+    // Explicit Obscura Rust headless browser mode (JS/SPA rendering -> clean Markdown, 0 MB idle RAM)
+    if engine == "obscura" {
+        return exec_obscura_fetch(url, selector, max_chars).await;
+    }
+
     // Explicit Scrapling mode or CSS selector extraction -> on-demand Python worker (0 MB idle RAM)
     if engine == "scrapling" || engine == "scrapling_dynamic" || !selector.is_empty() {
         if let Ok(scrap_out) =
@@ -1526,8 +1531,20 @@ async fn exec_web_fetch(args: &Value, cwd: &str, http: &reqwest::Client) -> Resu
         .to_lowercase();
     let body = resp.text().await.map_err(|e| e.to_string())?;
 
-    // Auto-upgrade to Scrapling if standard reqwest gets 403/429 or minimal JS shell in auto mode
-    if engine == "auto" && (status.as_u16() == 403 || status.as_u16() == 429) {
+    let cleaned = if content_type.contains("html") {
+        strip_html(&body)
+    } else {
+        body.clone()
+    };
+
+    // Auto-upgrade in `auto` mode if standard reqwest gets 403/429 or an empty JS/SPA shell
+    let looks_like_js_shell = content_type.contains("html")
+        && cleaned.trim().len() < 320
+        && body.to_lowercase().contains("<script");
+    if engine == "auto" && (status.as_u16() == 403 || status.as_u16() == 429 || looks_like_js_shell) {
+        if let Ok(obs_out) = exec_obscura_fetch(url, selector, max_chars).await {
+            return Ok(obs_out);
+        }
         if let Ok(scrap_out) =
             exec_scrapling_fetch(url, "scrapling", selector, adaptive, max_chars, cwd).await
         {
@@ -1535,14 +1552,64 @@ async fn exec_web_fetch(args: &Value, cwd: &str, http: &reqwest::Client) -> Resu
         }
     }
 
-    let cleaned = if content_type.contains("html") {
-        strip_html(&body)
-    } else {
-        body
-    };
     Ok(format!(
         "URL: {url}\nEngine: http (Rust reqwest)\nStatus: {status}\n\n{}",
         truncate_chars(&cleaned, max_chars)
+    ))
+}
+
+fn resolve_obscura_bin() -> Option<String> {
+    let home = dirs::home_dir()?;
+    let bin_name = if cfg!(windows) { "obscura.exe" } else { "obscura" };
+    let candidates = [
+        home.join(".local").join("bin").join(bin_name),
+        home.join(".agent-command").join("bin").join(bin_name),
+    ];
+    for c in candidates {
+        if c.is_file() {
+            return Some(c.to_string_lossy().to_string());
+        }
+    }
+    Some(bin_name.to_string())
+}
+
+async fn exec_obscura_fetch(
+    url: &str,
+    selector: &str,
+    max_chars: usize,
+) -> Result<String, String> {
+    let bin = resolve_obscura_bin().ok_or("Obscura binary not found")?;
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.arg("fetch")
+        .arg(url)
+        .arg("--dump")
+        .arg("markdown")
+        .arg("--quiet")
+        .arg("--timeout")
+        .arg("25");
+    if !selector.is_empty() {
+        cmd.arg("--selector").arg(selector);
+    }
+    let output = tokio::time::timeout(Duration::from_secs(35), cmd.output())
+        .await
+        .map_err(|_| "obscura fetch timed out (35s)".to_string())?
+        .map_err(|e| format!("Failed to launch obscura ({bin}): {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "obscura fetch failed (exit {:?}): {}",
+            output.status.code(),
+            truncate_chars(stderr.trim(), 400)
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if stdout.is_empty() {
+        return Err("obscura fetch returned empty body".to_string());
+    }
+    Ok(format!(
+        "URL: {url}\nEngine: obscura (Rust headless browser, JS rendered Markdown)\n\n{}",
+        truncate_chars(&stdout, max_chars)
     ))
 }
 
