@@ -69,7 +69,7 @@ pub fn resolve_hub_credentials() -> HubCredentials {
 
 fn target_base_url(hub_base: &str, machine_id: Option<&str>) -> String {
     match machine_id.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local") && !s.eq_ignore_ascii_case("hub")) {
-        Some(mid) => format!("{hub_base}/relay/{mid}"),
+        Some(mid) => format!("{hub_base}/relay/m/{mid}"),
         None => hub_base.to_string(),
     }
 }
@@ -248,8 +248,121 @@ pub async fn exec_fleet_control(args: &Value, http: &reqwest::Client) -> Result<
             }
             Ok(format!("Omni-Command Result:\n{}", security::redact_secrets(&truncate_chars(&body, 4000))))
         }
+        "corel" => {
+            if creds.token.is_empty() {
+                return Err("Thiếu GATEWAY_API_TOKEN trong ~/.agent-command/gateway.env.".to_string());
+            }
+            let op = args
+                .get("corel_op")
+                .and_then(|v| v.as_str())
+                .unwrap_or("status")
+                .trim()
+                .to_lowercase()
+                .replace('_', "-");
+            let mut payload = args
+                .get("payload")
+                .cloned()
+                .filter(|v| v.is_object())
+                .unwrap_or_else(|| json!({}));
+            if let Some(m) = machine.map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.entry("machine").or_insert_with(|| json!(m));
+                }
+            }
+            let endpoint = match op.as_str() {
+                "status" => format!("{}/v1/studio/corel/status", creds.base_url),
+                "list-fonts" | "fonts" => format!("{}/v1/studio/corel/fonts", creds.base_url),
+                "inspect" => format!("{}/v1/studio/corel/inspect", creds.base_url),
+                "create-design" => format!("{}/v1/studio/corel/create-design", creds.base_url),
+                "import-html" => format!("{}/v1/studio/corel/import-html", creds.base_url),
+                "import-svg" => format!("{}/v1/studio/corel/import-svg", creds.base_url),
+                "export" => format!("{}/v1/studio/corel/export", creds.base_url),
+                "freefall-control" => format!("{}/v1/studio/corel/freefall-control", creds.base_url),
+                other => {
+                    return Err(format!(
+                        "Unsupported corel_op '{other}'. Use: status, list_fonts, inspect, create_design, import_html, import_svg, export, freefall_control."
+                    ));
+                }
+            };
+            let resp = if op == "status" {
+                let url = if let Some(m) = machine.map(str::trim).filter(|s| !s.is_empty()) {
+                    format!("{endpoint}?machine={m}")
+                } else {
+                    endpoint
+                };
+                http.get(url)
+                    .bearer_auth(&creds.token)
+                    .timeout(Duration::from_secs(30))
+                    .send()
+                    .await
+                    .map_err(|e| format!("Corel status failed: {e}"))?
+            } else {
+                http.post(endpoint)
+                    .bearer_auth(&creds.token)
+                    .json(&payload)
+                    .timeout(Duration::from_secs(120))
+                    .send()
+                    .await
+                    .map_err(|e| format!("Corel '{op}' failed: {e}"))?
+            };
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                return Err(format!("Corel HTTP {}: {}", status.as_u16(), truncate_chars(&body, 400)));
+            }
+            Ok(format!("CorelDRAW ({op}) Result:\n{}", security::redact_secrets(&truncate_chars(&body, 5000))))
+        }
+        "vector" => {
+            if creds.token.is_empty() {
+                return Err("Thiếu GATEWAY_API_TOKEN trong ~/.agent-command/gateway.env.".to_string());
+            }
+            let op = args
+                .get("vector_op")
+                .and_then(|v| v.as_str())
+                .unwrap_or("extract")
+                .trim()
+                .to_lowercase()
+                .replace('_', "-");
+            let payload = args
+                .get("payload")
+                .cloned()
+                .filter(|v| v.is_object())
+                .unwrap_or_else(|| json!({}));
+            let endpoint = match op.as_str() {
+                "status" => format!("{}/v1/studio/vector/status", creds.base_url),
+                "detect" | "detect-objects" => format!("{}/v1/studio/vector/detect", creds.base_url),
+                "extract" | "extract-object" | "vectorize" => format!("{}/v1/studio/vector/extract", creds.base_url),
+                other => {
+                    return Err(format!(
+                        "Unsupported vector_op '{other}'. Use: status, detect, extract."
+                    ));
+                }
+            };
+            let resp = if op == "status" {
+                http.get(endpoint)
+                    .bearer_auth(&creds.token)
+                    .timeout(Duration::from_secs(20))
+                    .send()
+                    .await
+                    .map_err(|e| format!("Vector status failed: {e}"))?
+            } else {
+                http.post(endpoint)
+                    .bearer_auth(&creds.token)
+                    .json(&payload)
+                    .timeout(Duration::from_secs(150))
+                    .send()
+                    .await
+                    .map_err(|e| format!("Vector '{op}' failed: {e}"))?
+            };
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                return Err(format!("Vector HTTP {}: {}", status.as_u16(), truncate_chars(&body, 400)));
+            }
+            Ok(format!("Object Vectorizer ({op}) Result:\n{}", security::redact_secrets(&truncate_chars(&body, 6000))))
+        }
         _ => Err(format!(
-            "Unsupported fleet_control action '{action}'. Use: health, machines, exec, omni_run."
+            "Unsupported fleet_control action '{action}'. Use: health, machines, exec, omni_run, corel, vector."
         )),
     }
 }
@@ -264,7 +377,7 @@ mod tests {
         assert_eq!(target_base_url("http://127.0.0.1:8765", Some("hub")), "http://127.0.0.1:8765");
         assert_eq!(
             target_base_url("http://127.0.0.1:8765", Some("admin-pc-d102")),
-            "http://127.0.0.1:8765/relay/admin-pc-d102"
+            "http://127.0.0.1:8765/relay/m/admin-pc-d102"
         );
     }
 }

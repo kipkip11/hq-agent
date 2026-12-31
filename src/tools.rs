@@ -637,18 +637,21 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
         },
         LlmToolDef {
             name: "fleet_control".to_string(),
-            description: "HQ Agent v7.2 Supreme Fleet & Omni-Gateway Controller: check Hub health ('health'), list online Mac/Windows/Ubuntu fleet machines ('machines'), execute commands remotely on Windows/Ubuntu/Mac spokes ('exec'), or trigger the 4-lane Omni-Command engine ('omni_run' for Excel/Word/PPTX reports, Fast-Path OS apps/audio, Browser search, Desktop GUI).".to_string(),
+            description: "HQ Agent v7.3.2 Supreme Fleet, Omni-Gateway, CorelDRAW Triple-Engine & Smart Object-to-Vector Controller: check Hub health ('health'), list online Mac/Windows/Ubuntu fleet machines ('machines'), execute commands remotely ('exec'), trigger the 4-lane Omni-Command engine ('omni_run'), design inside CorelDRAW 2024 on Windows ('corel'), or extract clean editable vectors (.svg + color layers + optional CorelDRAW .cdr) of a specific target object from any raster image ('vector': detect/extract with logo, cnc, silhouette, illustration, lineart presets).".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["health", "machines", "exec", "omni_run"] },
+                    "action": { "type": "string", "enum": ["health", "machines", "exec", "omni_run", "corel", "vector"] },
                     "machine": { "type": "string", "description": "Target machine_id (e.g. 'admin-pc-d102', 'admin-pc-a87e', or omit/'hub' for local Hub)" },
                     "command": { "type": "string", "description": "Command to run on remote machine (for action='exec')" },
                     "cwd": { "type": "string" },
                     "shell": { "type": "string", "enum": ["auto", "powershell", "cmd", "bash", "zsh"] },
                     "timeout_secs": { "type": "integer" },
                     "text": { "type": "string", "description": "Natural-language Omni command (for action='omni_run', e.g. 'Tạo báo cáo Excel doanh thu Q1')" },
-                    "mode": { "type": "string", "enum": ["dry-run", "drive"], "description": "Execution mode for omni_run (default 'dry-run')" }
+                    "mode": { "type": "string", "enum": ["dry-run", "drive"], "description": "Execution mode for omni_run (default 'dry-run')" },
+                    "corel_op": { "type": "string", "enum": ["status", "list_fonts", "inspect", "create_design", "import_html", "import_svg", "export", "freefall_control"], "description": "CorelDRAW Triple-Engine Agency operation when action='corel'" },
+                    "vector_op": { "type": "string", "enum": ["status", "detect", "extract"], "description": "Smart Object-to-Vector operation when action='vector': 'detect' locates bounding boxes by target description, 'extract' isolates ONLY the target object and outputs layered mm-scaled SVG (+ optional CorelDRAW .cdr)" },
+                    "payload": { "type": "object", "description": "JSON payload for action='corel' or action='vector' (e.g. image_path, target, bbox, preset='logo'|'cnc'|'silhouette'|'illustration'|'lineart', mask_mode='auto'|'chroma'|'rembg'|'none', max_colors, target_width_mm, separate_color_layers, send_to_corel)" }
                 },
                 "required": ["action"]
             }),

@@ -99,6 +99,9 @@ pub const TOOL_GROUPS: &[ToolGroupSpec] = &[
             "windows", "ubuntu", "admin-pc", "remote", "omni", "/goal", "hẹn giờ", "ai-os", "aios", "qc gate", "evidence",
             "bằng chứng", "ngân sách", "budget", "proposal", "nghiệm thu", "state machine", "dlq",
             "backup", "dead letter", "usage report", "báo cáo token",
+            "corel", "coreldraw", ".cdr", "freefall", "in ấn", "cmyk", "standee", "backdrop", "tem nhãn",
+            "vector", "vecter", "tách vector", "tách vecter", "tách đối tượng", "tách logo", "tách nền",
+            "trace", "powertrace", ".svg", "svg", "cnc", "laser", "khắc dấu", "silhouette", "lineart",
         ],
     },
     ToolGroupSpec {
