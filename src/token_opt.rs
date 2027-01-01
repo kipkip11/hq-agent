@@ -176,6 +176,7 @@ pub fn filter_tools_for_groups(
             t.name.starts_with("mcp__")
                 && !t.name.starts_with("mcp__hq_studio_vault__")
                 && !t.name.starts_with("mcp__hq_studio_aios__")
+                && !t.name.starts_with("mcp__hq_second_brain__")
         })
         .count();
     let plugin_count = all_tools
@@ -183,9 +184,9 @@ pub fn filter_tools_for_groups(
         .filter(|t| t.name.starts_with("plugin__"))
         .count();
 
-    // Always keep compact HQ Studio Vault tools (5 tools: repo_list_assigned, repo_search,
-    // repo_read_file, vault_list_plugins, vault_run_plugin) available on every turn so agents
-    // never lose Repo Vault visibility when additional MCP servers (e.g. 16-tool AI-OS) are enabled.
+    // Always keep compact HQ Studio Vault tools (5 tools) and Second Brain tools (7 tools)
+    // available on every turn so agents never lose Repo Vault or Second Brain visibility when
+    // additional large MCP servers (e.g. cua-driver or 16-tool AI-OS) are enabled.
     let include_aios_mcp = include_all
         || active_groups.contains("automation")
         || active_groups.contains("skills_plugins");
@@ -204,7 +205,9 @@ pub fn filter_tools_for_groups(
             if t.name.starts_with("plugin__") {
                 return include_plugins;
             }
-            if t.name.starts_with("mcp__hq_studio_vault__") {
+            if t.name.starts_with("mcp__hq_studio_vault__")
+                || t.name.starts_with("mcp__hq_second_brain__")
+            {
                 return true;
             }
             if t.name.starts_with("mcp__hq_studio_aios__") {
@@ -545,5 +548,26 @@ mod tests {
         let exposed = filter_tools_for_groups(&all_tools, &desk);
         assert!(exposed.iter().any(|t| t.name == "mcp__cua_driver__tool_0"));
         assert!(exposed.iter().any(|t| t.name == "mcp__freefall__freefall_act"));
+    }
+
+    #[test]
+    fn second_brain_mcp_always_exposed_even_above_cap() {
+        let mut all_tools = Vec::new();
+        for i in 0..20 {
+            all_tools.push(LlmToolDef {
+                name: format!("mcp__cua_driver__tool_{i}"),
+                description: "cua".to_string(),
+                parameters: serde_json::json!({}),
+            });
+        }
+        all_tools.push(LlmToolDef {
+            name: "mcp__hq_second_brain__brain_search".to_string(),
+            description: "search".to_string(),
+            parameters: serde_json::json!({}),
+        });
+        let empty = HashSet::new();
+        let exposed = filter_tools_for_groups(&all_tools, &empty);
+        assert!(exposed.iter().any(|t| t.name == "mcp__hq_second_brain__brain_search"));
+        assert!(!exposed.iter().any(|t| t.name == "mcp__cua_driver__tool_0"));
     }
 }
