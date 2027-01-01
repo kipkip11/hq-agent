@@ -417,7 +417,40 @@ pub fn build_auto_recall_block(
         }
     }
 
-    if picked.is_empty() && profile_block.is_empty() {
+    let mut extra_block = String::new();
+    if let Ok(models) = storage.list_mental_models(None, 5) {
+        let strong: Vec<_> = models.into_iter().filter(|m| m.confidence >= 0.65).take(4).collect();
+        if !strong.is_empty() {
+            extra_block.push_str("\n[Mô hình nhận thức & Sự kiện cốt lõi (Hindsight Memory):]\n");
+            for m in strong {
+                extra_block.push_str(&format!(
+                    "- [{} | ev={} | {:.0}%] {}: {}\n",
+                    m.kind,
+                    m.evidence_count,
+                    m.confidence * 100.0,
+                    m.topic,
+                    tools::truncate_chars(&m.statement, 130)
+                ));
+            }
+        }
+    }
+    if let Ok(handoffs) = storage.list_handoffs(Some(&norm_cwd), Some("open"), 3) {
+        if !handoffs.is_empty() {
+            extra_block.push_str("\n[Handoff đang mở giữa các Agent (ai-memory):]\n");
+            for h in handoffs {
+                extra_block.push_str(&format!(
+                    "- `{}` ({} → {}): {} | Fail trước đó: {}\n",
+                    h.id,
+                    h.from_agent,
+                    h.to_agent,
+                    tools::truncate_chars(&h.summary, 110),
+                    tools::truncate_chars(&h.failed_approaches, 90)
+                ));
+            }
+        }
+    }
+
+    if picked.is_empty() && profile_block.is_empty() && extra_block.is_empty() {
         return lessons_block;
     }
 
@@ -444,6 +477,9 @@ pub fn build_auto_recall_block(
     }
     if !lessons_block.is_empty() {
         block.push_str(&lessons_block);
+    }
+    if !extra_block.is_empty() {
+        block.push_str(&extra_block);
     }
     block
 }
@@ -659,4 +695,95 @@ pub fn sanitize_history_for_provider(
     }
 
     out
+}
+
+/// Cascading subdirectory `AGENTS.md` / `CLAUDE.md` loader (Hermes `subdirectory_hints.py` + OpenCode):
+/// When the agent touches files inside nested directories, automatically inject the nearest
+/// directory-local rules/instructions (bounded & deduplicated, skips workspace root already loaded).
+pub fn load_subdirectory_hints(cwd: &str, touched_files: &[String], max_chars: usize) -> String {
+    let root = std::path::Path::new(cwd);
+    let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let mut visited_dirs: HashSet<std::path::PathBuf> = HashSet::new();
+    let mut sections: Vec<String> = Vec::new();
+    let mut used_chars = 0usize;
+
+    for raw in touched_files {
+        let p = std::path::Path::new(raw);
+        let abs = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            root.join(p)
+        };
+        let mut cur = if abs.is_dir() {
+            abs
+        } else {
+            match abs.parent() {
+                Some(par) => par.to_path_buf(),
+                None => continue,
+            }
+        };
+        let mut steps = 0usize;
+        while steps < 5 {
+            let cur_canon = cur.canonicalize().unwrap_or_else(|_| cur.clone());
+            if cur_canon == root_canon || !cur_canon.starts_with(&root_canon) {
+                break;
+            }
+            if visited_dirs.insert(cur_canon.clone()) {
+                for fname in ["AGENTS.md", "CLAUDE.md"] {
+                    let cand = cur_canon.join(fname);
+                    if cand.is_file() {
+                        if let Ok(text) = std::fs::read_to_string(&cand) {
+                            let trimmed = text.trim();
+                            if !trimmed.is_empty() {
+                                let remaining = max_chars.saturating_sub(used_chars);
+                                if remaining < 80 {
+                                    return sections.join("\n\n");
+                                }
+                                let rel = cur_canon
+                                    .strip_prefix(&root_canon)
+                                    .unwrap_or(&cur_canon)
+                                    .display()
+                                    .to_string();
+                                let snippet = crate::tools::truncate_chars(trimmed, remaining.min(600));
+                                used_chars += snippet.chars().count();
+                                sections.push(format!("[Local Rules: {rel}/{fname}]\n{snippet}"));
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            match cur.parent() {
+                Some(par) => cur = par.to_path_buf(),
+                None => break,
+            }
+            steps += 1;
+        }
+    }
+    sections.join("\n\n")
+}
+
+#[cfg(test)]
+mod sub_hint_tests {
+    use super::*;
+
+    #[test]
+    fn loads_nested_agents_md_and_skips_root() {
+        let tmp = std::env::temp_dir().join(format!("hq_subhint_{}", uuid::Uuid::new_v4().simple()));
+        let nested = tmp.join("packages/api");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(tmp.join("AGENTS.md"), "ROOT RULE SHOULD SKIP").unwrap();
+        std::fs::write(nested.join("AGENTS.md"), "Always validate JWT signatures in api/").unwrap();
+        let file = nested.join("auth.rs");
+        std::fs::write(&file, "fn ok() {}").unwrap();
+
+        let hints = load_subdirectory_hints(
+            &tmp.display().to_string(),
+            &[file.display().to_string()],
+            1200,
+        );
+        assert!(hints.contains("Always validate JWT signatures"));
+        assert!(!hints.contains("ROOT RULE SHOULD SKIP"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

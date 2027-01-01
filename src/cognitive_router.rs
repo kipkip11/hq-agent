@@ -189,6 +189,24 @@ fn is_persistent_goal_prompt(clean: &str) -> bool {
     markers.iter().any(|m| low.contains(m))
 }
 
+fn is_advisory_only_prompt(clean: &str) -> bool {
+    let low = clean.to_lowercase();
+    let markers = [
+        "đừng làm gì vội",
+        "đừng sửa vội",
+        "chưa cần sửa",
+        "không sửa code",
+        "chỉ hỏi tôi",
+        "chỉ cần hỏi",
+        "hãy hỏi tôi",
+        "đừng chạy lệnh",
+        "don't edit yet",
+        "do not modify",
+        "just ask me",
+    ];
+    markers.iter().any(|m| low.contains(m))
+}
+
 /// Route an incoming prompt to the optimal cognitive tier before building the LLM wire payload.
 pub fn route_prompt(raw_prompt: &str) -> CognitiveRoute {
     let clean = extract_clean_user_intent(raw_prompt);
@@ -201,6 +219,18 @@ pub fn route_prompt(raw_prompt: &str) -> CognitiveRoute {
             suggested_reasoning_effort: Some("low"),
             max_tokens_override: Some(256),
             strategy_hint: "Trả lời ngắn gọn, tự nhiên trong 1-2 câu. Không gọi công cụ.",
+        };
+    }
+
+    if is_advisory_only_prompt(&clean) {
+        return CognitiveRoute {
+            tier: CognitiveTier::FastChat,
+            skip_tools: true,
+            escalate_to_reasoning_model: false,
+            is_persistent_goal: false,
+            suggested_reasoning_effort: Some("low"),
+            max_tokens_override: Some(1024),
+            strategy_hint: "Người dùng yêu cầu KHÔNG thực thi hay sửa file vội. Hãy trả lời / hỏi lại đúng trọng tâm, ngắn gọn và chờ xác nhận.",
         };
     }
 

@@ -110,6 +110,59 @@ pub struct UserProfileRecord {
     pub updated_at: String,
 }
 
+/// Hindsight-inspired typed memory record: world_fact | experience | observation | mental_model.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MentalModelRecord {
+    pub key: String,
+    pub kind: String,
+    pub topic: String,
+    pub statement: String,
+    pub evidence_count: i64,
+    pub confidence: f64,
+    pub source_sessions: String,
+    pub updated_at: String,
+}
+
+/// Hermes Curator skill lifecycle record (active -> stale -> archived; never deleted).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillUsageRecord {
+    pub slug: String,
+    pub use_count: i64,
+    pub state: String, // "active" | "stale" | "archived"
+    pub pinned: bool,
+    pub last_used_at: String,
+    pub updated_at: String,
+}
+
+/// `ai-memory`-inspired cross-agent typed handoff packet (single-claim ownership).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandoffRecord {
+    pub id: String,
+    pub workspace_cwd: String,
+    pub from_agent: String,
+    pub to_agent: String,
+    pub owner: String,
+    pub status: String, // "open" | "claimed" | "completed"
+    pub summary: String,
+    pub failed_approaches: String,
+    pub open_questions: String,
+    pub transcript_ref: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// DeepSeek Harness `dsh-goal` CAS-revisioned durable goal.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoalRecord {
+    pub id: String,
+    pub revision: i64,
+    pub phase: String, // "active" | "paused" | "blocked" | "complete"
+    pub title: String,
+    pub blocked_code: String,
+    pub blocked_reason: String,
+    pub updated_at: String,
+}
+
 pub struct Storage {
     conn: Mutex<Connection>,
 }
@@ -214,6 +267,48 @@ impl Storage {
                 value TEXT NOT NULL,
                 confidence REAL NOT NULL DEFAULT 0.70,
                 hits INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS mental_models (
+                key TEXT PRIMARY KEY,
+                kind TEXT NOT NULL DEFAULT 'observation',
+                topic TEXT NOT NULL DEFAULT 'general',
+                statement TEXT NOT NULL,
+                evidence_count INTEGER NOT NULL DEFAULT 1,
+                confidence REAL NOT NULL DEFAULT 0.65,
+                source_sessions TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS skill_usage (
+                slug TEXT PRIMARY KEY,
+                use_count INTEGER NOT NULL DEFAULT 0,
+                state TEXT NOT NULL DEFAULT 'active',
+                pinned INTEGER NOT NULL DEFAULT 0,
+                last_used_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS handoffs (
+                id TEXT PRIMARY KEY,
+                workspace_cwd TEXT NOT NULL DEFAULT '',
+                from_agent TEXT NOT NULL DEFAULT 'hq-agent',
+                to_agent TEXT NOT NULL DEFAULT 'any',
+                owner TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'open',
+                summary TEXT NOT NULL DEFAULT '',
+                failed_approaches TEXT NOT NULL DEFAULT '',
+                open_questions TEXT NOT NULL DEFAULT '',
+                transcript_ref TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_handoffs_cwd_status ON handoffs(workspace_cwd, status, updated_at DESC);
+            CREATE TABLE IF NOT EXISTS goals (
+                id TEXT PRIMARY KEY,
+                revision INTEGER NOT NULL DEFAULT 1,
+                phase TEXT NOT NULL DEFAULT 'active',
+                title TEXT NOT NULL,
+                blocked_code TEXT NOT NULL DEFAULT '',
+                blocked_reason TEXT NOT NULL DEFAULT '',
                 updated_at TEXT NOT NULL
             );",
         )
@@ -1180,5 +1275,386 @@ impl Storage {
             .execute("DELETE FROM user_profile WHERE key = ?1", params![key.trim()])
             .map_err(|e| e.to_string())?;
         Ok(changed > 0)
+    }
+
+    // ---- Hindsight Typed Memory (world_fact | experience | observation | mental_model) ----
+
+    pub fn upsert_mental_model(
+        &self,
+        key: &str,
+        kind: &str,
+        topic: &str,
+        statement: &str,
+        confidence: f64,
+        session_id: &str,
+    ) -> Result<(), String> {
+        let k = key.trim();
+        let st = statement.trim();
+        if k.is_empty() || st.is_empty() {
+            return Ok(());
+        }
+        let norm_kind = match kind.trim().to_lowercase().as_str() {
+            "world_fact" | "fact" => "world_fact",
+            "experience" => "experience",
+            "mental_model" | "belief" => "mental_model",
+            _ => "observation",
+        };
+        let norm_topic = if topic.trim().is_empty() { "general" } else { topic.trim() };
+        let now = Utc::now().to_rfc3339();
+        let conf = confidence.clamp(0.1, 1.0);
+        let conn = self.conn.lock().map_err(|e| format!("db lock: {e}"))?;
+        conn.execute(
+            "INSERT INTO mental_models (key, kind, topic, statement, evidence_count, confidence, source_sessions, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7)
+             ON CONFLICT(key) DO UPDATE SET
+               kind = excluded.kind,
+               topic = excluded.topic,
+               statement = excluded.statement,
+               evidence_count = mental_models.evidence_count + 1,
+               confidence = MIN(1.0, MAX(mental_models.confidence, excluded.confidence) + 0.04),
+               source_sessions = CASE
+                 WHEN excluded.source_sessions = '' OR instr(mental_models.source_sessions, excluded.source_sessions) > 0
+                 THEN mental_models.source_sessions
+                 WHEN mental_models.source_sessions = '' THEN excluded.source_sessions
+                 ELSE mental_models.source_sessions || ',' || excluded.source_sessions
+               END,
+               updated_at = excluded.updated_at",
+            params![k, norm_kind, norm_topic, st, conf, session_id.trim(), now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_mental_models(&self, kind_filter: Option<&str>, limit: usize) -> Result<Vec<MentalModelRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| format!("db lock: {e}"))?;
+        let lim = limit.clamp(1, 50) as i64;
+        let sql = if kind_filter.map(|s| !s.trim().is_empty()).unwrap_or(false) {
+            "SELECT key, kind, topic, statement, evidence_count, confidence, source_sessions, updated_at
+             FROM mental_models WHERE kind = ?1
+             ORDER BY confidence DESC, evidence_count DESC, updated_at DESC LIMIT ?2"
+        } else {
+            "SELECT key, kind, topic, statement, evidence_count, confidence, source_sessions, updated_at
+             FROM mental_models
+             ORDER BY confidence DESC, evidence_count DESC, updated_at DESC LIMIT ?1"
+        };
+        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+        let mapper = |r: &rusqlite::Row<'_>| {
+            Ok(MentalModelRecord {
+                key: r.get(0)?,
+                kind: r.get(1)?,
+                topic: r.get(2)?,
+                statement: r.get(3)?,
+                evidence_count: r.get(4)?,
+                confidence: r.get(5)?,
+                source_sessions: r.get(6)?,
+                updated_at: r.get(7)?,
+            })
+        };
+        let rows = if let Some(kf) = kind_filter.filter(|s| !s.trim().is_empty()) {
+            stmt.query_map(params![kf.trim(), lim], mapper)
+        } else {
+            stmt.query_map(params![lim], mapper)
+        }
+        .map_err(|e| e.to_string())?;
+        Ok(rows.flatten().collect())
+    }
+
+    // ---- Hermes Curator Skill Lifecycle ----
+
+    pub fn record_skill_use(&self, slug: &str) -> Result<(), String> {
+        let s = slug.trim();
+        if s.is_empty() {
+            return Ok(());
+        }
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().map_err(|e| format!("db lock: {e}"))?;
+        conn.execute(
+            "INSERT INTO skill_usage (slug, use_count, state, pinned, last_used_at, updated_at)
+             VALUES (?1, 1, 'active', 0, ?2, ?2)
+             ON CONFLICT(slug) DO UPDATE SET
+               use_count = skill_usage.use_count + 1,
+               state = 'active',
+               last_used_at = excluded.last_used_at,
+               updated_at = excluded.updated_at",
+            params![s, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn set_skill_pinned(&self, slug: &str, pinned: bool) -> Result<(), String> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().map_err(|e| format!("db lock: {e}"))?;
+        conn.execute(
+            "INSERT INTO skill_usage (slug, use_count, state, pinned, last_used_at, updated_at)
+             VALUES (?1, 0, 'active', ?2, ?3, ?3)
+             ON CONFLICT(slug) DO UPDATE SET pinned = excluded.pinned, state = CASE WHEN excluded.pinned = 1 THEN 'active' ELSE skill_usage.state END, updated_at = excluded.updated_at",
+            params![slug.trim(), i64::from(pinned), now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Deterministically transition inactive non-pinned skills: active -> stale -> archived (never deletes).
+    pub fn curate_skill_lifecycle(&self, stale_days: i64, archive_days: i64) -> Result<(usize, usize), String> {
+        let now_dt = Utc::now();
+        let now = now_dt.to_rfc3339();
+        let stale_cutoff = (now_dt - chrono::Duration::days(stale_days.max(1))).to_rfc3339();
+        let archive_cutoff = (now_dt - chrono::Duration::days(archive_days.max(stale_days + 1))).to_rfc3339();
+        let conn = self.conn.lock().map_err(|e| format!("db lock: {e}"))?;
+        let archived = conn
+            .execute(
+                "UPDATE skill_usage SET state = 'archived', updated_at = ?1
+                 WHERE pinned = 0 AND state != 'archived' AND last_used_at < ?2",
+                params![now, archive_cutoff],
+            )
+            .map_err(|e| e.to_string())?;
+        let staled = conn
+            .execute(
+                "UPDATE skill_usage SET state = 'stale', updated_at = ?1
+                 WHERE pinned = 0 AND state = 'active' AND last_used_at < ?2",
+                params![now, stale_cutoff],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok((staled, archived))
+    }
+
+    #[allow(dead_code)]
+    pub fn list_skill_usage(&self, limit: usize) -> Result<Vec<SkillUsageRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| format!("db lock: {e}"))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT slug, use_count, state, pinned, last_used_at, updated_at
+                 FROM skill_usage ORDER BY pinned DESC, use_count DESC, last_used_at DESC LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![limit.clamp(1, 200) as i64], |r| {
+                Ok(SkillUsageRecord {
+                    slug: r.get(0)?,
+                    use_count: r.get(1)?,
+                    state: r.get(2)?,
+                    pinned: r.get::<_, i64>(3)? != 0,
+                    last_used_at: r.get(4)?,
+                    updated_at: r.get(5)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(rows.flatten().collect())
+    }
+
+    // ---- ai-memory Typed Cross-Agent Handoffs (single-claim) ----
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_handoff(
+        &self,
+        workspace_cwd: &str,
+        from_agent: &str,
+        to_agent: &str,
+        summary: &str,
+        failed_approaches: &str,
+        open_questions: &str,
+        transcript_ref: &str,
+    ) -> Result<HandoffRecord, String> {
+        let id = format!("ho_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let now = Utc::now().to_rfc3339();
+        let rec = HandoffRecord {
+            id: id.clone(),
+            workspace_cwd: workspace_cwd.trim().to_string(),
+            from_agent: if from_agent.trim().is_empty() { "hq-agent".to_string() } else { from_agent.trim().to_string() },
+            to_agent: if to_agent.trim().is_empty() { "any".to_string() } else { to_agent.trim().to_string() },
+            owner: String::new(),
+            status: "open".to_string(),
+            summary: summary.trim().to_string(),
+            failed_approaches: failed_approaches.trim().to_string(),
+            open_questions: open_questions.trim().to_string(),
+            transcript_ref: transcript_ref.trim().to_string(),
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        let conn = self.conn.lock().map_err(|e| format!("db lock: {e}"))?;
+        conn.execute(
+            "INSERT INTO handoffs (id, workspace_cwd, from_agent, to_agent, owner, status, summary, failed_approaches, open_questions, transcript_ref, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                rec.id, rec.workspace_cwd, rec.from_agent, rec.to_agent, rec.owner, rec.status,
+                rec.summary, rec.failed_approaches, rec.open_questions, rec.transcript_ref,
+                rec.created_at, rec.updated_at
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(rec)
+    }
+
+    pub fn claim_handoff(&self, id: &str, owner: &str) -> Result<bool, String> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().map_err(|e| format!("db lock: {e}"))?;
+        let changed = conn
+            .execute(
+                "UPDATE handoffs SET status = 'claimed', owner = ?1, updated_at = ?2
+                 WHERE id = ?3 AND status = 'open'",
+                params![owner.trim(), now, id.trim()],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(changed == 1)
+    }
+
+    pub fn complete_handoff(&self, id: &str) -> Result<bool, String> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().map_err(|e| format!("db lock: {e}"))?;
+        let changed = conn
+            .execute(
+                "UPDATE handoffs SET status = 'completed', updated_at = ?1 WHERE id = ?2",
+                params![now, id.trim()],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(changed == 1)
+    }
+
+    pub fn list_handoffs(&self, workspace_cwd: Option<&str>, status: Option<&str>, limit: usize) -> Result<Vec<HandoffRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| format!("db lock: {e}"))?;
+        let lim = limit.clamp(1, 50) as i64;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, workspace_cwd, from_agent, to_agent, owner, status, summary, failed_approaches, open_questions, transcript_ref, created_at, updated_at
+                 FROM handoffs
+                 WHERE (?1 = '' OR workspace_cwd = ?1)
+                   AND (?2 = '' OR status = ?2)
+                 ORDER BY updated_at DESC
+                 LIMIT ?3",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(
+                params![workspace_cwd.unwrap_or("").trim(), status.unwrap_or("").trim(), lim],
+                |r| {
+                    Ok(HandoffRecord {
+                        id: r.get(0)?,
+                        workspace_cwd: r.get(1)?,
+                        from_agent: r.get(2)?,
+                        to_agent: r.get(3)?,
+                        owner: r.get(4)?,
+                        status: r.get(5)?,
+                        summary: r.get(6)?,
+                        failed_approaches: r.get(7)?,
+                        open_questions: r.get(8)?,
+                        transcript_ref: r.get(9)?,
+                        created_at: r.get(10)?,
+                        updated_at: r.get(11)?,
+                    })
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(rows.flatten().collect())
+    }
+
+    // ---- DeepSeek Harness CAS-Revisioned Goals ----
+
+    #[allow(dead_code)]
+    pub fn create_goal(&self, title: &str) -> Result<GoalRecord, String> {
+        let id = format!("goal_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let now = Utc::now().to_rfc3339();
+        let rec = GoalRecord {
+            id: id.clone(),
+            revision: 1,
+            phase: "active".to_string(),
+            title: title.trim().to_string(),
+            blocked_code: String::new(),
+            blocked_reason: String::new(),
+            updated_at: now,
+        };
+        let conn = self.conn.lock().map_err(|e| format!("db lock: {e}"))?;
+        conn.execute(
+            "INSERT INTO goals (id, revision, phase, title, blocked_code, blocked_reason, updated_at)
+             VALUES (?1, 1, 'active', ?2, '', '', ?3)",
+            params![rec.id, rec.title, rec.updated_at],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(rec)
+    }
+
+    #[allow(dead_code)]
+    pub fn transition_goal_cas(
+        &self,
+        id: &str,
+        expected_revision: i64,
+        phase: &str,
+        blocked_code: &str,
+        blocked_reason: &str,
+    ) -> Result<GoalRecord, String> {
+        let norm_phase = match phase.trim().to_lowercase().as_str() {
+            "active" | "paused" | "blocked" | "complete" => phase.trim().to_lowercase(),
+            other => return Err(format!("Invalid goal phase '{other}'. Use: active|paused|blocked|complete")),
+        };
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().map_err(|e| format!("db lock: {e}"))?;
+        let changed = conn
+            .execute(
+                "UPDATE goals SET revision = revision + 1, phase = ?1, blocked_code = ?2, blocked_reason = ?3, updated_at = ?4
+                 WHERE id = ?5 AND revision = ?6",
+                params![norm_phase, blocked_code.trim(), blocked_reason.trim(), now, id.trim(), expected_revision],
+            )
+            .map_err(|e| e.to_string())?;
+        if changed != 1 {
+            return Err(format!("CAS conflict on goal '{id}' at revision {expected_revision}"));
+        }
+        conn.query_row(
+            "SELECT id, revision, phase, title, blocked_code, blocked_reason, updated_at FROM goals WHERE id = ?1",
+            params![id.trim()],
+            |r| {
+                Ok(GoalRecord {
+                    id: r.get(0)?,
+                    revision: r.get(1)?,
+                    phase: r.get(2)?,
+                    title: r.get(3)?,
+                    blocked_code: r.get(4)?,
+                    blocked_reason: r.get(5)?,
+                    updated_at: r.get(6)?,
+                })
+            },
+        )
+        .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod v8_storage_tests {
+    use super::*;
+
+    #[test]
+    fn hindsight_handoff_curator_and_goal_cas_work() {
+        let tmp = std::env::temp_dir().join(format!("hq_v8_store_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let st = Storage::open(&tmp.join("hq.db")).expect("db");
+
+        // Hindsight mental models
+        st.upsert_mental_model("repo.build", "world_fact", "build", "Use cargo test", 0.8, "s1").unwrap();
+        st.upsert_mental_model("repo.build", "mental_model", "build", "Always run cargo test --release", 0.85, "s2").unwrap();
+        let mm = st.list_mental_models(None, 10).unwrap();
+        assert_eq!(mm.len(), 1);
+        assert_eq!(mm[0].evidence_count, 2);
+        assert!(mm[0].source_sessions.contains("s1"));
+        assert!(mm[0].source_sessions.contains("s2"));
+
+        // Handoff single-claim
+        let ho = st.create_handoff("/tmp/w", "hq-agent", "hermes", "Fix auth", "Regex failed", "Check TTL?", "sess_1").unwrap();
+        assert!(st.claim_handoff(&ho.id, "hermes-1").unwrap());
+        assert!(!st.claim_handoff(&ho.id, "codex-2").unwrap());
+        assert!(st.complete_handoff(&ho.id).unwrap());
+
+        // Goal CAS
+        let g = st.create_goal("Ship v8.0").unwrap();
+        let g2 = st.transition_goal_cas(&g.id, 1, "blocked", "missing-key", "Need API key").unwrap();
+        assert_eq!(g2.revision, 2);
+        assert!(st.transition_goal_cas(&g.id, 1, "complete", "", "").is_err());
+
+        // Skill curator
+        st.record_skill_use("rust-pro").unwrap();
+        st.set_skill_pinned("rust-pro", true).unwrap();
+        let (staled, archived) = st.curate_skill_lifecycle(14, 30).unwrap();
+        assert_eq!((staled, archived), (0, 0));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

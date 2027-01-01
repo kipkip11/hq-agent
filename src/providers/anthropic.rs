@@ -191,23 +191,13 @@ pub async fn stream_chat(
         "stream": true,
     });
     if !system_parts.is_empty() {
-        // Native Anthropic Prompt Caching: mark static system prefix as ephemeral cache breakpoint (up to 90% cheaper!)
         let sys_blocks: Vec<Value> = system_parts
             .iter()
-            .enumerate()
-            .map(|(idx, part)| {
-                if idx == 0 {
-                    json!({
-                        "type": "text",
-                        "text": part,
-                        "cache_control": { "type": "ephemeral" }
-                    })
-                } else {
-                    json!({
-                        "type": "text",
-                        "text": part
-                    })
-                }
+            .map(|part| {
+                json!({
+                    "type": "text",
+                    "text": part
+                })
             })
             .collect();
         payload["system"] = Value::Array(sys_blocks);
@@ -221,24 +211,19 @@ pub async fn stream_chat(
         payload["temperature"] = json!(t);
     }
     if !tools.is_empty() {
-        let last_tool_idx = tools.len() - 1;
         let wire_tools: Vec<Value> = tools
             .iter()
-            .enumerate()
-            .map(|(idx, t)| {
-                let mut obj = json!({
+            .map(|t| {
+                json!({
                     "name": t.name,
                     "description": t.description,
                     "input_schema": t.parameters,
-                });
-                if idx == last_tool_idx {
-                    obj["cache_control"] = json!({ "type": "ephemeral" });
-                }
-                obj
+                })
             })
             .collect();
         payload["tools"] = Value::Array(wire_tools);
     }
+    apply_four_breakpoint_cache(&mut payload);
 
     let send_anth = |body: &Value| {
         let mut req = client
@@ -274,23 +259,7 @@ pub async fn stream_chat(
         let low = body.to_lowercase();
         if low.contains("cache_control") || low.contains("temperature") || low.contains("thinking") {
             let mut adapted = payload.clone();
-            if let Some(obj) = adapted.as_object_mut() {
-                obj.remove("temperature");
-                if let Some(sys) = obj.get_mut("system").and_then(|v| v.as_array_mut()) {
-                    for b in sys {
-                        if let Some(bo) = b.as_object_mut() {
-                            bo.remove("cache_control");
-                        }
-                    }
-                }
-                if let Some(ts) = obj.get_mut("tools").and_then(|v| v.as_array_mut()) {
-                    for t in ts {
-                        if let Some(to) = t.as_object_mut() {
-                            to.remove("cache_control");
-                        }
-                    }
-                }
-            }
+            strip_cache_and_temperature(&mut adapted);
             resp = tokio::time::timeout(
                 std::time::Duration::from_secs(crate::providers::LLM_TTFB_TIMEOUT_SECS),
                 send_anth(&adapted),
@@ -469,4 +438,170 @@ pub async fn stream_chat(
         result.finish_reason = "end_turn".to_string();
     }
     Ok(result)
+}
+
+/// Hermes-style 4-breakpoint Anthropic Prompt Caching:
+/// - Skips one-shot requests (no tools, <=1 message, no assistant/tool turns) to avoid paying
+///   1.25x-2x cache write cost with zero readback.
+/// - Allocates up to 4 `cache_control: {"type": "ephemeral"}` breakpoints:
+///   1. Static system prefix (`system[0]`)
+///   2. Dynamic system tail (`system[last]` if len > 1)
+///   3. Last tool schema (`tools[last]`)
+///   4. Last 1-2 non-system messages (fills remaining budget up to 4 total).
+pub(crate) fn apply_four_breakpoint_cache(payload: &mut Value) {
+    let has_tools = payload
+        .get("tools")
+        .and_then(|v| v.as_array())
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+    let msg_len = payload
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let has_multi_role = payload
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .any(|m| m.get("role").and_then(|v| v.as_str()) == Some("assistant"))
+        })
+        .unwrap_or(false);
+    if !has_tools && !has_multi_role && msg_len <= 1 {
+        return;
+    }
+
+    let marker = json!({ "type": "ephemeral" });
+    let mut budget = 4usize;
+
+    if let Some(sys) = payload.get_mut("system").and_then(|v| v.as_array_mut()) {
+        if !sys.is_empty() && budget > 0 {
+            if let Some(obj) = sys[0].as_object_mut() {
+                obj.insert("cache_control".to_string(), marker.clone());
+                budget -= 1;
+            }
+        }
+        if sys.len() > 1 && budget > 0 {
+            let last = sys.len() - 1;
+            if let Some(obj) = sys[last].as_object_mut() {
+                obj.insert("cache_control".to_string(), marker.clone());
+                budget -= 1;
+            }
+        }
+    }
+
+    if budget > 0 {
+        if let Some(tools) = payload.get_mut("tools").and_then(|v| v.as_array_mut()) {
+            if let Some(last_tool) = tools.last_mut().and_then(|v| v.as_object_mut()) {
+                last_tool.insert("cache_control".to_string(), marker.clone());
+                budget -= 1;
+            }
+        }
+    }
+
+    if budget > 0 {
+        if let Some(msgs) = payload.get_mut("messages").and_then(|v| v.as_array_mut()) {
+            let target_count = budget.min(2).min(msgs.len());
+            let start = msgs.len().saturating_sub(target_count);
+            for msg in msgs.iter_mut().skip(start) {
+                if budget == 0 {
+                    break;
+                }
+                if let Some(blocks) = msg.get_mut("content").and_then(|v| v.as_array_mut()) {
+                    if let Some(last_block) = blocks.last_mut().and_then(|v| v.as_object_mut()) {
+                        let btype = last_block
+                            .get("type")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if btype == "text" || btype == "tool_result" || btype == "tool_use" {
+                            last_block.insert("cache_control".to_string(), marker.clone());
+                            budget -= 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Remove `temperature` and all `cache_control` markers (system, tools, and messages)
+/// for strict LiteLLM / proxy fallback on HTTP 400.
+pub(crate) fn strip_cache_and_temperature(payload: &mut Value) {
+    let Some(obj) = payload.as_object_mut() else {
+        return;
+    };
+    obj.remove("temperature");
+    for key in ["system", "tools"] {
+        if let Some(arr) = obj.get_mut(key).and_then(|v| v.as_array_mut()) {
+            for item in arr {
+                if let Some(io) = item.as_object_mut() {
+                    io.remove("cache_control");
+                }
+            }
+        }
+    }
+    if let Some(msgs) = obj.get_mut("messages").and_then(|v| v.as_array_mut()) {
+        for msg in msgs {
+            if let Some(blocks) = msg.get_mut("content").and_then(|v| v.as_array_mut()) {
+                for b in blocks {
+                    if let Some(bo) = b.as_object_mut() {
+                        bo.remove("cache_control");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    fn count_markers(v: &Value) -> usize {
+        match v {
+            Value::Object(map) => {
+                let here = usize::from(map.contains_key("cache_control"));
+                here + map.values().map(count_markers).sum::<usize>()
+            }
+            Value::Array(arr) => arr.iter().map(count_markers).sum(),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn four_breakpoint_cache_caps_at_four_and_strips_cleanly() {
+        let mut payload = json!({
+            "system": [
+                {"type": "text", "text": "static"},
+                {"type": "text", "text": "dynamic"}
+            ],
+            "tools": [{"name": "read_file", "input_schema": {}}],
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "hello"}]},
+                {"role": "user", "content": [{"type": "text", "text": "check"}]}
+            ],
+            "temperature": 0.2
+        });
+        apply_four_breakpoint_cache(&mut payload);
+        assert_eq!(count_markers(&payload), 4);
+        assert!(payload["system"][0].get("cache_control").is_some());
+        assert!(payload["system"][1].get("cache_control").is_some());
+        assert!(payload["tools"][0].get("cache_control").is_some());
+        assert!(payload["messages"][2]["content"][0].get("cache_control").is_some());
+
+        strip_cache_and_temperature(&mut payload);
+        assert_eq!(count_markers(&payload), 0);
+        assert!(payload.get("temperature").is_none());
+    }
+
+    #[test]
+    fn one_shot_request_skips_cache_markers() {
+        let mut payload = json!({
+            "system": [{"type": "text", "text": "summarize"}],
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "text"}]}]
+        });
+        apply_four_breakpoint_cache(&mut payload);
+        assert_eq!(count_markers(&payload), 0);
+    }
 }

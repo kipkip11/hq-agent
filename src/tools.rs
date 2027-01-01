@@ -108,13 +108,15 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
         },
         LlmToolDef {
             name: "code_intel".to_string(),
-            description: "Fast Rust code intelligence & verification: outline (symbols + exact line numbers so you read only needed ranges), find_def, find_refs, verify (auto-detects cargo/flutter/pytest/npm/go & returns RTK-compressed errors), git_diff_summary.".to_string(),
+            description: "Fast Rust code intelligence, LSP semantic navigation & verification: outline, find_def, find_refs, verify, git_diff_summary, plus real stdio LSP queries (lsp_def, lsp_refs, lsp_impl, lsp_hover, lsp_diagnostics with 1-based line/col).".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["outline", "find_def", "find_refs", "verify", "git_diff_summary"] },
-                    "path": { "type": "string", "description": "File path (outline) or project directory" },
+                    "action": { "type": "string", "enum": ["outline", "find_def", "find_refs", "verify", "git_diff_summary", "lsp_def", "lsp_refs", "lsp_impl", "lsp_hover", "lsp_diagnostics"] },
+                    "path": { "type": "string", "description": "File path (outline / LSP) or project directory" },
                     "symbol": { "type": "string", "description": "Symbol name (find_def / find_refs)" },
+                    "line": { "type": "integer", "description": "1-based line number (for LSP queries)" },
+                    "col": { "type": "integer", "description": "1-based column number (for LSP queries)" },
                     "mode": { "type": "string", "enum": ["auto", "check", "test"], "description": "Verify mode (default auto)" }
                 },
                 "required": ["action"]
@@ -261,14 +263,36 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
         },
         LlmToolDef {
             name: "memory_write".to_string(),
-            description: "Save or update a persistent long-term memory fact by key (automatically recalled in future sessions).".to_string(),
+            description: "Save or update persistent long-term memory, user profile traits, OR Hindsight typed memory (`scope='world_fact'|'experience'|'observation'|'mental_model'`).".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "key": { "type": "string", "description": "Unique memory key (e.g. 'user.preference.style')" },
-                    "value": { "type": "string", "description": "Fact, lesson learned, or rule to remember" }
+                    "key": { "type": "string", "description": "Unique memory key (e.g. 'user.preference.style' or 'repo.build.cmd')" },
+                    "value": { "type": "string", "description": "Fact, lesson learned, or synthesized mental model statement" },
+                    "scope": { "type": "string", "description": "Optional: memory (default), user_profile, world_fact, experience, observation, mental_model" },
+                    "topic": { "type": "string", "description": "Optional topic tag for Hindsight typed memory" },
+                    "category": { "type": "string", "description": "Optional category for user_profile" }
                 },
                 "required": ["key", "value"]
+            }),
+        },
+        LlmToolDef {
+            name: "handoff_manager".to_string(),
+            description: "ai-memory-style cross-agent typed handoff protocol (single-claim ownership): create, claim, complete, or list handoffs between HQ Agent, Hermes, DeepSeek Harness, and Antigravity.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["create", "claim", "complete", "list"] },
+                    "id": { "type": "string", "description": "Handoff ID (for claim / complete)" },
+                    "to_agent": { "type": "string", "description": "Target agent (e.g. 'hermes', 'antigravity', 'harness', 'any')" },
+                    "owner": { "type": "string", "description": "Claiming agent identity (for claim)" },
+                    "summary": { "type": "string", "description": "Current state and what remains" },
+                    "failed_approaches": { "type": "string", "description": "Approaches already tried that failed" },
+                    "open_questions": { "type": "string", "description": "Open questions or blockers" },
+                    "transcript_ref": { "type": "string", "description": "Optional session/log reference" },
+                    "status": { "type": "string", "description": "Optional filter for list: open, claimed, completed" }
+                },
+                "required": ["action"]
             }),
         },
         LlmToolDef {
@@ -649,6 +673,21 @@ pub fn builtin_tool_defs() -> Vec<LlmToolDef> {
             }),
         },
         LlmToolDef {
+            name: "run_workflow".to_string(),
+            description: "Dynamic Workflow & RLM Orchestration (Antigravity run_workflow + Prime Agent rlm() + DeepSeek Harness workflow-ptc): run a Python orchestration script with host RPC callbacks `phase(name)`, `log(*args)`, `agent(prompt, role=..., isolate=..., max_turns=..., required_keys=[...])`, `rlm(prompt, role=...)`, `parallel(items, fn)`, `pipeline(items, fn)`, and `hq_memory(query)`. Set `result = ...` to return structured JSON.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "script": { "type": "string", "description": "Python orchestration script body (assign output to `result`)" },
+                    "args": { "type": "object", "description": "Optional JSON input dict exposed to the script as `args`" },
+                    "max_agents": { "type": "integer", "description": "Hard ceiling on subagents spawned (1..8, default 6)" },
+                    "timeout_secs": { "type": "integer", "description": "Wall-clock timeout in seconds (10..300, default 120)" },
+                    "cwd": { "type": "string" }
+                },
+                "required": ["script"]
+            }),
+        },
+        LlmToolDef {
             name: "fleet_control".to_string(),
             description: "HQ Agent v7.3.2 Supreme Fleet, Omni-Gateway, CorelDRAW Triple-Engine & Smart Object-to-Vector Controller: check Hub health ('health'), list online Mac/Windows/Ubuntu fleet machines ('machines'), execute commands remotely ('exec'), trigger the 4-lane Omni-Command engine ('omni_run'), design inside CorelDRAW 2024 on Windows ('corel'), or extract clean editable vectors (.svg + color layers + optional CorelDRAW .cdr) of a specific target object from any raster image ('vector': detect/extract with logo, cnc, silhouette, illustration, lineart presets).".to_string(),
             parameters: json!({
@@ -1016,11 +1055,11 @@ pub async fn execute_tool(
 ) -> Result<String, String> {
     if name.starts_with("mcp__") {
         let out = mcp.call_tool(name, args.clone(), http).await?;
-        return Ok(truncate_chars(&out, MAX_TOOL_OUTPUT_CHARS));
+        return Ok(crate::spill::maybe_spill_output("mcp", name, &out, MAX_TOOL_OUTPUT_CHARS));
     }
     if name.starts_with("plugin__") {
         let out = plugins::execute_plugin_tool(name, args, cwd, http).await?;
-        return Ok(truncate_chars(&out, MAX_TOOL_OUTPUT_CHARS));
+        return Ok(crate::spill::maybe_spill_output("plugin", name, &out, MAX_TOOL_OUTPUT_CHARS));
     }
 
     let raw_out = match name {
@@ -1048,8 +1087,17 @@ pub async fn execute_tool(
         "ask_user" => Ok(format_ask_user_prompt(args)),
         "memory_read" => exec_memory_read(args, storage),
         "memory_write" => exec_memory_write(args, storage),
+        "handoff_manager" => exec_handoff_manager(args, cwd, storage),
         "session_search" => exec_session_search(args, storage),
-        "skill_manager" | "list_skills" => skills::exec_skill_manager(args, http).await,
+        "skill_manager" | "list_skills" => {
+            let out = skills::exec_skill_manager(args, http).await?;
+            if arg_str(args, &["action"]).unwrap_or("").eq_ignore_ascii_case("read") {
+                if let Some(slug) = arg_str(args, &["name"]) {
+                    let _ = storage.record_skill_use(slug);
+                }
+            }
+            Ok(out)
+        }
         "plugin_manager" => plugins::exec_plugin_manager(args).await,
         "checkpoint_manager" => checkpoint::exec_checkpoint_manager(args, cwd),
         "project_analyzer" => analyzer::exec_project_analyzer(args, cwd).await,
@@ -1062,13 +1110,14 @@ pub async fn execute_tool(
         "schedule_task" => scheduler::exec_schedule_task(args, cwd, storage),
         "delegate_task" => Box::pin(subagent::run_subagent_task(args, cwd, storage, http, mcp, procs, browser)).await,
         "delegate_swarm" => Box::pin(crate::swarm::exec_delegate_swarm(args, cwd, storage, http, mcp, procs, browser)).await,
+        "run_workflow" => Box::pin(crate::workflow::exec_run_workflow(args, cwd, storage, http, mcp, procs, browser)).await,
         "fleet_control" => crate::fleet_tool::exec_fleet_control(args, http).await,
         "design_studio" => design_studio::exec_design_studio(args, cwd, http, browser).await,
         "verify_project" => verifier::exec_verify_project(args, cwd).await,
         "network_ops" => network_ops::exec_network_ops(args, cwd, http).await,
         _ => Err(format!("Unknown tool: {name}")),
     }?;
-    Ok(truncate_chars(&raw_out, MAX_TOOL_OUTPUT_CHARS))
+    Ok(crate::spill::maybe_spill_output("hq", name, &raw_out, MAX_TOOL_OUTPUT_CHARS))
 }
 
 /// Flexible string argument extractor with alias fallback (tolerates LLM parameter naming drift).
@@ -1936,7 +1985,79 @@ fn exec_memory_read(args: &Value, storage: &Storage) -> Result<String, String> {
             ));
         }
     }
+    if let Ok(models) = storage.list_mental_models(None, 12) {
+        if !models.is_empty() {
+            out.push_str("\n--- Hindsight Mental Models & Facts ---\n");
+            for m in models {
+                out.push_str(&format!(
+                    "- [{} | {} | ev={} | {:.0}%] {}: {}\n",
+                    m.kind, m.topic, m.evidence_count, m.confidence * 100.0, m.key, m.statement
+                ));
+            }
+        }
+    }
+    if let Ok(handoffs) = storage.list_handoffs(None, Some("open"), 5) {
+        if !handoffs.is_empty() {
+            out.push_str("\n--- Open Cross-Agent Handoffs ---\n");
+            for h in handoffs {
+                out.push_str(&format!("- `{}` ({} → {}): {}\n", h.id, h.from_agent, h.to_agent, h.summary));
+            }
+        }
+    }
     Ok(out)
+}
+
+fn exec_handoff_manager(args: &Value, cwd: &str, storage: &Storage) -> Result<String, String> {
+    let action = arg_str(args, &["action"]).unwrap_or("list").trim().to_lowercase();
+    match action.as_str() {
+        "create" => {
+            let summary = arg_str(args, &["summary"]).ok_or("Missing 'summary'")?;
+            let ho = storage.create_handoff(
+                cwd,
+                "hq-agent",
+                arg_str(args, &["to_agent"]).unwrap_or("any"),
+                summary,
+                arg_str(args, &["failed_approaches"]).unwrap_or(""),
+                arg_str(args, &["open_questions"]).unwrap_or(""),
+                arg_str(args, &["transcript_ref"]).unwrap_or(""),
+            )?;
+            Ok(format!("Created handoff `{}` (open) → `{}`: {}", ho.id, ho.to_agent, ho.summary))
+        }
+        "claim" => {
+            let id = arg_str(args, &["id"]).ok_or("Missing 'id'")?;
+            let owner = arg_str(args, &["owner"]).unwrap_or("hq-agent");
+            if storage.claim_handoff(id, owner)? {
+                Ok(format!("Claimed handoff `{id}` exclusively for `{owner}`."))
+            } else {
+                Err(format!("Handoff `{id}` could not be claimed (missing or already claimed)."))
+            }
+        }
+        "complete" => {
+            let id = arg_str(args, &["id"]).ok_or("Missing 'id'")?;
+            if storage.complete_handoff(id)? {
+                Ok(format!("Completed handoff `{id}`."))
+            } else {
+                Err(format!("Handoff `{id}` not found."))
+            }
+        }
+        "list" => {
+            let items = storage.list_handoffs(Some(cwd), arg_str(args, &["status"]), 20)?;
+            if items.is_empty() {
+                return Ok("No handoffs found for this workspace.".to_string());
+            }
+            let lines: Vec<String> = items
+                .into_iter()
+                .map(|h| {
+                    format!(
+                        "- `{}` [{}] {} → {} (owner={}): {} | failed={} | open={}",
+                        h.id, h.status, h.from_agent, h.to_agent, h.owner, h.summary, h.failed_approaches, h.open_questions
+                    )
+                })
+                .collect();
+            Ok(lines.join("\n"))
+        }
+        _ => Err(format!("Unknown handoff action '{action}'. Use: create, claim, complete, list.")),
+    }
 }
 
 fn exec_memory_write(args: &Value, storage: &Storage) -> Result<String, String> {
@@ -1961,6 +2082,14 @@ fn exec_memory_write(args: &Value, storage: &Storage) -> Result<String, String> 
             .unwrap_or("style");
         storage.upsert_user_profile(key, cat, value, 0.90)?;
         return Ok(format!("Saved user profile trait '{key}' (category={cat})."));
+    }
+    if matches!(scope.as_str(), "world_fact" | "fact" | "experience" | "observation" | "mental_model" | "belief") {
+        let topic = args
+            .get("topic")
+            .and_then(|v| v.as_str())
+            .unwrap_or("general");
+        storage.upsert_mental_model(key, &scope, topic, value, 0.80, "")?;
+        return Ok(format!("Saved Hindsight '{scope}' memory '{key}' (topic={topic})."));
     }
     storage.memory_write(key, value)?;
     Ok(format!("Saved memory key '{key}'."))
@@ -2039,6 +2168,14 @@ pub fn build_workspace_context(
     if !soul.trim().is_empty() {
         ctx.push_str("\n[HQ Agent SOUL.md — Quy tắc & Bản sắc tự học]\n");
         ctx.push_str(&truncate_chars(soul.trim(), 3000));
+        ctx.push('\n');
+    }
+
+    // Prime Agent `/refine`: inject adaptive rules overlay kept separate from immutable base prompt
+    let adaptive = crate::workflow::read_adaptive_rules();
+    if !adaptive.trim().is_empty() {
+        ctx.push_str("\n[Adaptive Rules (/refine — Quy tắc thích ứng)]\n");
+        ctx.push_str(&truncate_chars(adaptive.trim(), 1200));
         ctx.push('\n');
     }
 

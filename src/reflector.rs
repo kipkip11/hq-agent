@@ -157,8 +157,25 @@ pub fn spawn_background_reflection(
     input: ReflectionInput,
 ) {
     tokio::spawn(async move {
-        // Phase A: Always run zero-token deterministic User Persona extraction
+        // Phase A: Always run zero-token deterministic User Persona extraction + Skill Curator
         let persona_updates = extract_and_save_user_persona(&storage, &input);
+        let _ = storage.curate_skill_lifecycle(14, 30);
+
+        // Record skill usage when actions reference skills, and synthesize verified experience
+        if input.ran_verification && input.recovered_from_error && !input.files.is_empty() {
+            let topic = std::path::Path::new(&input.files[0])
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("general");
+            let key = format!("experience.{}", topic);
+            let stmt = format!(
+                "Resolved issue touching {} after {} actions: {}",
+                truncate_chars(&input.files.join(", "), 80),
+                input.actions.len(),
+                truncate_chars(&input.outcome_reply, 140)
+            );
+            let _ = storage.upsert_mental_model(&key, "experience", topic, &stmt, 0.72, &input.session_id);
+        }
 
         // Phase B: Only invoke LLM skill synthesis on genuinely complex, verified turns
         // (avoids wasting tokens or creating noisy micro-skills on trivial tasks!)

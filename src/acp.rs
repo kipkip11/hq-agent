@@ -42,6 +42,9 @@ impl AcpServer {
     pub fn new(storage: Storage) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<String>), String> {
         let http = providers::build_http_client()?;
         let (stdout_tx, stdout_rx) = mpsc::unbounded_channel();
+        tokio::spawn(async {
+            crate::spill::prune_old_spills();
+        });
         let srv = Arc::new(Self {
             storage: Arc::new(storage),
             http,
@@ -504,6 +507,49 @@ impl AcpServer {
             return;
         }
 
+        // Hermes-style `/btw <question>`: context-aware read-only side question (zero history pollution)
+        if let Some(side_q) = prompt_text.trim().strip_prefix("/btw ") {
+            let q = side_q.trim();
+            if !q.is_empty() {
+                match self.run_side_question(&session_id, q).await {
+                    Ok(usage) => {
+                        self.send_result(
+                            &req_id,
+                            json!({
+                                "stopReason": "end_turn",
+                                "sideQuestion": true,
+                                "usage": {
+                                    "inputTokens": usage.input_tokens,
+                                    "outputTokens": usage.output_tokens,
+                                    "totalTokens": usage.total_tokens,
+                                }
+                            }),
+                        );
+                    }
+                    Err(e) => self.send_error(&req_id, -32000, &e),
+                }
+                return;
+            }
+        }
+
+        // Prime Agent `/refine`: manage adaptive rules overlay without touching immutable base prompt
+        if prompt_text.trim() == "/refine" || prompt_text.trim().starts_with("/refine ") {
+            let arg = prompt_text.trim().strip_prefix("/refine").unwrap_or("").trim();
+            let msg = match crate::workflow::handle_refine_command(arg) {
+                Ok(ok) => ok,
+                Err(e) => format!("Lỗi `/refine`: {e}"),
+            };
+            self.send_session_update(
+                &session_id,
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": msg }
+                }),
+            );
+            self.send_result(&req_id, json!({ "stopReason": "end_turn", "refine": true }));
+            return;
+        }
+
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         self.cancel_channels
             .lock()
@@ -660,7 +706,18 @@ impl AcpServer {
         let mut active_tools = if cognitive_route.skip_tools {
             Vec::new()
         } else {
-            token_opt::filter_tools_for_groups(&all_tools, &active_groups)
+            let filtered = token_opt::filter_tools_for_groups(&all_tools, &active_groups);
+            if token_opt::is_minimal_core_intent(user_prompt, &active_groups) {
+                filtered
+                    .into_iter()
+                    .filter(|t| {
+                        token_opt::MINIMAL_CORE_TOOL_NAMES.contains(&t.name.as_str())
+                            || t.name.starts_with("mcp__hq_second_brain__")
+                    })
+                    .collect()
+            } else {
+                filtered
+            }
         };
 
         let refreshed_rec = self.storage.get_session(session_id)?.unwrap_or(rec);
@@ -772,6 +829,15 @@ impl AcpServer {
             - Khi hoàn tất hoặc bị chặn, luôn kết thúc bằng tóm tắt ngắn gọn: **Trạng thái** · **Đã làm** · **Kiểm chứng** · **Lỗi/Việc còn lại**.\n",
         );
 
+        let max_dyn_chars = if providers::is_compact_or_weak_model(&model_name) {
+            3600
+        } else {
+            6000
+        };
+        if dynamic_system.chars().count() > max_dyn_chars {
+            dynamic_system = tools::truncate_chars(&dynamic_system, max_dyn_chars);
+        }
+
         let stored = self.storage.get_messages(session_id, 120)?;
         let mut messages: Vec<LlmMessage> = Vec::with_capacity(stored.len() + 3);
         // Keep static system prompt separate first so Anthropic/OpenAI/DeepSeek prefix caches hit 75-90%!
@@ -853,6 +919,9 @@ impl AcpServer {
         let mut last_failed_tool: Option<(String, String)> = None;
         let mut last_any_error: Option<(String, String)> = None;
         let mut consecutive_file_shell_calls: usize = 0;
+        let mut last_read_path = String::new();
+        let mut consecutive_same_file_reads: usize = 0;
+        let mut seen_subhint_dirs: HashSet<String> = HashSet::new();
         let mut wrap_up_nudged = false;
         let mut active_provider = provider.clone();
         let mut active_model = model_name.clone();
@@ -1118,6 +1187,57 @@ impl AcpServer {
                             break;
                         }
                     }
+                    // If still failing with a transient stream/decode/timeout error (e.g. proxy SSE drop),
+                    // retry the active provider once cleanly after a short pause.
+                    if let Err(ref still_err) = turn_res {
+                        let low = still_err.to_lowercase();
+                        if low.contains("stream read error")
+                            || low.contains("error decoding response body")
+                            || low.contains("timed out")
+                            || low.contains("unexpected eof")
+                        {
+                            tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+                            let (r_tx, mut r_rx) = mpsc::unbounded_channel::<LlmStreamEvent>();
+                            let sid_r = session_id.to_string();
+                            let out_r = self.stdout_tx.clone();
+                            let r_fwd = tokio::spawn(async move {
+                                while let Some(ev) = r_rx.recv().await {
+                                    let update = match ev {
+                                        LlmStreamEvent::TextDelta(t) => json!({
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": { "type": "text", "text": t }
+                                        }),
+                                        LlmStreamEvent::ThoughtDelta(t) => json!({
+                                            "sessionUpdate": "agent_thought_chunk",
+                                            "content": { "type": "text", "text": t }
+                                        }),
+                                    };
+                                    if let Ok(line) = serde_json::to_string(&json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": { "sessionId": sid_r, "update": update }
+                                    })) {
+                                        let _ = out_r.send(line);
+                                    }
+                                }
+                            });
+                            let retry_same = providers::stream_chat(
+                                &self.http,
+                                &active_provider,
+                                &active_model,
+                                &wire_messages,
+                                &active_tools,
+                                cfg.temperature,
+                                eff_max_tokens,
+                                r_tx,
+                            )
+                            .await;
+                            let _ = r_fwd.await;
+                            if retry_same.is_ok() {
+                                turn_res = retry_same;
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1125,6 +1245,12 @@ impl AcpServer {
             total_usage.input_tokens += turn.usage.input_tokens;
             total_usage.output_tokens += turn.usage.output_tokens;
             total_usage.total_tokens += turn.usage.total_tokens;
+
+            // DSH token-meter pattern: anchor compaction on real provider input_tokens
+            let ctx_win = context_compact::estimate_model_context_tokens(&active_model);
+            if context_compact::should_compact_by_usage(turn.usage.input_tokens, ctx_win, 0.80) {
+                let _ = self.maybe_compact_session(session_id, 1);
+            }
 
             if turn.usage.total_tokens > 0 {
                 let _ = crate::aios::record_usage(
@@ -1810,7 +1936,7 @@ impl AcpServer {
                     };
 
                     // v6.0 Exit-Code-Aware Cognitive Telemetry, 3-State Circuit Breaker & Auto-Escalation
-                    let tool_failed = status_str != "completed"
+                    let mut tool_failed = status_str != "completed"
                         || autonomy::is_tool_output_failure(&tc.name, &tool_output);
                     let action_desc = memory_engine::format_tool_action(
                         &tc.name,
@@ -2124,6 +2250,44 @@ impl AcpServer {
                         }
                     }
 
+                    // Sequential-Read Guard: prevent burning 20-80 turns reading the same file chunk by chunk
+                    if tc.name == "read_file" {
+                        let rpath = tc
+                            .arguments
+                            .get("path")
+                            .or_else(|| tc.arguments.get("file_path"))
+                            .or_else(|| tc.arguments.get("file"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        if !rpath.is_empty() && rpath == last_read_path {
+                            consecutive_same_file_reads += 1;
+                        } else {
+                            last_read_path = rpath.clone();
+                            consecutive_same_file_reads = 1;
+                        }
+                        if consecutive_same_file_reads == 3 {
+                            tool_output.push_str(
+                                "\n\n[Read-Loop Guard] Bạn đã đọc liên tiếp 3 đoạn trên cùng 1 file. \
+                                KHÔNG đọc tuần tự từng khúc nhỏ nữa — hãy dùng `search_files(pattern=..., path=...)` \
+                                để nhảy thẳng tới hàm/từ khóa cần tìm hoặc dùng `code_intel` để xem cấu trúc file.",
+                            );
+                        } else if consecutive_same_file_reads >= 6 {
+                            tool_failed = true;
+                            tool_output = format!(
+                                "[Read-Loop Guard] Đã chặn đọc tuần tự quá {} lần trên cùng file '{}'. \
+                                Hãy dùng `search_files` (grep theo từ khóa/tên hàm) hoặc trả lời ngay nếu đã có đủ thông tin.",
+                                consecutive_same_file_reads, rpath
+                            );
+                        }
+                    } else if matches!(
+                        tc.name.as_str(),
+                        "search_files" | "code_intel" | "edit_file" | "multi_edit" | "write_file" | "run_command"
+                    ) {
+                        consecutive_same_file_reads = 0;
+                    }
+
                     // Tool Preference Guard: nudge away from repetitive read-only shell commands
                     if autonomy::is_read_only_file_shell_call(&tc.name, &tc.arguments) {
                         consecutive_file_shell_calls += 1;
@@ -2143,6 +2307,26 @@ impl AcpServer {
                     }
 
                     let tool_ms = tool_started.elapsed().as_millis() as u64;
+                    if !tool_failed && !touched_now.is_empty() {
+                        let new_files: Vec<String> = touched_now
+                            .iter()
+                            .filter(|f| {
+                                let key = std::path::Path::new(f)
+                                    .parent()
+                                    .map(|p| p.display().to_string())
+                                    .unwrap_or_default();
+                                !key.is_empty() && seen_subhint_dirs.insert(key)
+                            })
+                            .cloned()
+                            .collect();
+                        if !new_files.is_empty() {
+                            let sub_hints = memory_engine::load_subdirectory_hints(&cwd, &new_files, 1_200);
+                            if !sub_hints.trim().is_empty() {
+                                tool_output.push_str("\n\n");
+                                tool_output.push_str(&sub_hints);
+                            }
+                        }
+                    }
                     turn_actions.push(action_desc);
                     turn_files.extend(touched_now);
 
@@ -2321,6 +2505,86 @@ impl AcpServer {
         self.storage.set_session_summary(session_id, &bounded_summary)?;
         self.storage.delete_messages_before_id(session_id, keep_from_id)?;
         Ok(())
+    }
+
+    /// Context-aware side question (`/btw`): answers a question ABOUT the active session
+    /// without mutating session history, calling tools, or invalidating the main transcript.
+    async fn run_side_question(&self, session_id: &str, question: &str) -> Result<LlmUsage, String> {
+        let cfg = HqAgentConfig::load_or_create();
+        let rec = self
+            .storage
+            .get_session(session_id)?
+            .ok_or_else(|| format!("Unknown session: {session_id}"))?;
+        let (provider, model_name) = cfg
+            .resolve_provider_and_model(rec.model.as_deref())
+            .ok_or_else(|| "Chưa có Provider nào được cấu hình cho /btw.".to_string())?;
+        let msgs = self.storage.get_messages(session_id, 80)?;
+        let mut digest = String::new();
+        if !rec.summary.trim().is_empty() {
+            digest.push_str(&format!("[Summary]\n{}\n\n", tools::truncate_chars(&rec.summary, 3000)));
+        }
+        for m in msgs.iter().rev().take(24).rev() {
+            if m.role == "user" || m.role == "assistant" {
+                let piece = tools::truncate_chars(&security::redact_secrets(&m.content), 1000);
+                digest.push_str(&format!("[{}]: {}\n", m.role, piece));
+            }
+        }
+        let wire = vec![
+            LlmMessage {
+                role: "system".to_string(),
+                content: "Bạn là cùng trợ lý đang làm việc trong hội thoại bên dưới. Người dùng hỏi một câu PHỤ bằng `/btw` trong khi tác vụ chính giữ nguyên.\n\
+                Quy tắc:\n- CHỈ trả lời câu hỏi phụ dựa trên ngữ cảnh đã có.\n- KHÔNG tiếp tục hay sửa tác vụ chính.\n- KHÔNG gọi tool.\n- Ngắn gọn, trực diện; nếu ngữ cảnh không đủ thì nói rõ.".to_string(),
+                images: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_name: None,
+            },
+            LlmMessage {
+                role: "user".to_string(),
+                content: format!("{digest}\n---\nCâu hỏi phụ (/btw): {question}"),
+                images: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_name: None,
+            },
+        ];
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<LlmStreamEvent>();
+        let sid = session_id.to_string();
+        let out_tx = self.stdout_tx.clone();
+        let fwd = tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                if let LlmStreamEvent::TextDelta(t) = ev {
+                    if let Ok(line) = serde_json::to_string(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": sid,
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": t }
+                            }
+                        }
+                    })) {
+                        let _ = out_tx.send(line);
+                    }
+                }
+            }
+        });
+
+        let res = providers::stream_chat(
+            &self.http,
+            &provider,
+            &model_name,
+            &wire,
+            &[],
+            Some(0.2),
+            Some(1024),
+            tx,
+        )
+        .await;
+        let _ = fwd.await;
+        Ok(res?.usage)
     }
 }
 

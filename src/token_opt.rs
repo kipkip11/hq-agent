@@ -2,21 +2,17 @@ use crate::providers::{LlmMessage, LlmToolDef};
 use regex::Regex;
 use std::collections::HashSet;
 
-/// Core always-on tools (~1,500 tokens vs ~6,800 tokens for all 29 tools -> saves ~75% schema tokens!).
+/// Core always-on tools (~900 tokens vs ~6,800 tokens for all tools -> keeps small/proxy models sharp).
 pub const CORE_TOOL_NAMES: &[&str] = &[
     "read_file",
     "edit_file",
-    "multi_edit",
     "write_file",
     "search_files",
     "list_dir",
     "run_command",
     "desktop_control",
     "process_manage",
-    "code_intel",
     "tool_search",
-    "memory_read",
-    "memory_write",
     "ask_user",
 ];
 
@@ -84,18 +80,19 @@ pub const TOOL_GROUPS: &[ToolGroupSpec] = &[
     },
     ToolGroupSpec {
         id: "skills_plugins",
-        summary: "Self-learning 490+ Skills, SOUL.md, dynamic hot-reload Plugins, AST Security Guard, file Checkpoints/Rollback, & session history search",
-        tools: &["skill_manager", "plugin_manager", "checkpoint_manager", "session_search"],
+        summary: "Self-learning Skills, SOUL.md, Plugins, Checkpoints/Rollback, Long-term Memory, & Session Search",
+        tools: &["skill_manager", "plugin_manager", "checkpoint_manager", "session_search", "memory_read", "memory_write", "handoff_manager", "multi_edit", "code_intel"],
         keywords: &[
             "skill", "plugin", "soul", "checkpoint", "rollback", "khôi phục", "bảo mật", "security",
             "session_search", "lịch sử", "nhớ lại", "tự học", "hub", "ponytail", "superpowers", "matt pocock",
-            "repo", "kho repo", "vault", "github repo",
+            "repo", "kho repo", "vault", "github repo", "memory", "ghi nhớ", "multi_edit", "code_intel",
+            "refactor", "symbol", "kiến trúc",
         ],
     },
     ToolGroupSpec {
         id: "automation",
         summary: "AI-OS PRO Orchestrator, Persistent SQLite Task Planner, Cron Scheduler (24/7 jobs), 6-Role Subagent delegation, Parallel Swarm (delegate_swarm) & Multi-Machine Fleet/Omni Commander (fleet_control)",
-        tools: &["aios_control", "task_planner", "schedule_task", "delegate_task", "delegate_swarm", "fleet_control"],
+        tools: &["aios_control", "task_planner", "schedule_task", "delegate_task", "delegate_swarm", "run_workflow", "fleet_control"],
         keywords: &[
             "kế hoạch", "plan", "planner", "cron", "lịch", "định kỳ", "schedule", "subagent",
             "delegate", "chia việc", "song song", "swarm", "parallel", "fan-out", "fleet", "đa máy",
@@ -570,4 +567,30 @@ mod tests {
         assert!(exposed.iter().any(|t| t.name == "mcp__hq_second_brain__brain_search"));
         assert!(!exposed.iter().any(|t| t.name == "mcp__cua_driver__tool_0"));
     }
+
+    #[test]
+    fn minimal_core_profile_keeps_schema_lean() {
+        assert!(is_minimal_core_intent("đọc file Cargo.toml", &HashSet::new()));
+        assert!(!is_minimal_core_intent("chụp màn hình desktop", &HashSet::from(["desktop".to_string()])));
+        let long_prompt = "x".repeat(260);
+        assert!(!is_minimal_core_intent(&long_prompt, &HashSet::new()));
+        assert!(MINIMAL_CORE_TOOL_NAMES.len() <= 8);
+    }
+}
+
+/// Pi-inspired minimal core toolset (~600 tokens) for tiny single-step lookups/edits.
+pub const MINIMAL_CORE_TOOL_NAMES: &[&str] = &[
+    "read_file",
+    "edit_file",
+    "write_file",
+    "search_files",
+    "list_dir",
+    "run_command",
+    "tool_search",
+];
+
+/// Returns true when the prompt is a short, focused coding/inspection request with no
+/// specialized toolset keywords activated — safe to use the lean 7-tool Pi profile.
+pub fn is_minimal_core_intent(prompt: &str, active_groups: &HashSet<String>) -> bool {
+    active_groups.is_empty() && prompt.trim().chars().count() <= 180
 }

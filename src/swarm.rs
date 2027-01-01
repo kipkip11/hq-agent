@@ -197,14 +197,21 @@ pub async fn exec_delegate_swarm(
     for (wid, role, ms, res) in results {
         match res {
             Ok(out) => {
+                let stall_flag = if out.trim().is_empty() {
+                    " [Swarm Monitor: EMPTY_OUTPUT]"
+                } else if ms >= 90_000 {
+                    " [Swarm Monitor: SLOW_WORKER]"
+                } else {
+                    ""
+                };
                 report.push_str(&format!(
-                    "\n--- [PASS] Worker `{wid}` (role={role}, {ms} ms) ---\n{}\n",
+                    "\n--- [PASS] Worker `{wid}` (role={role}, {ms} ms){stall_flag} ---\n{}\n",
                     truncate_chars(&out, 4_500)
                 ));
             }
             Err(err) => {
                 report.push_str(&format!(
-                    "\n--- [FAIL] Worker `{wid}` (role={role}, {ms} ms) ---\nError: {err}\n"
+                    "\n--- [FAIL] Worker `{wid}` (role={role}, {ms} ms) [Swarm Monitor: NEEDS_RETRY_OR_REROUTE] ---\nError: {err}\n"
                 ));
             }
         }

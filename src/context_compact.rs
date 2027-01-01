@@ -249,6 +249,13 @@ pub fn build_structured_summary(existing: &str, older: &[StoredMessage]) -> Stri
             section.push_str(&format!("- {r}\n"));
         }
     }
+    let pins = extract_pinned_constraints(older, 6);
+    if !pins.is_empty() {
+        section.push_str("### Pinned Constraints\n");
+        for p in pins {
+            section.push_str(&format!("- {p}\n"));
+        }
+    }
 
     bound_utf8_tail(section.trim(), MAX_SUMMARY_CHARS)
 }
@@ -412,4 +419,76 @@ mod tests {
         // Must not have an orphaned tool message immediately after summary
         assert_ne!(out[2].role, "tool");
     }
+
+    #[test]
+    fn pinned_constraints_and_usage_anchor_preserve_critical_rules() {
+        let msgs = vec![
+            mk_msg(1, "user", "[PIN] Không bao giờ xóa bảng users\nMUST keep API backward compatible\nhello normal line", None, None),
+            mk_msg(2, "assistant", "Ok tôi nhớ. TUYỆT ĐỐI không force-push main.", None, None),
+        ];
+        let pins = extract_pinned_constraints(&msgs, 6);
+        assert!(pins.iter().any(|l| l.contains("bảng users")));
+        assert!(pins.iter().any(|l| l.contains("backward compatible")));
+        assert!(pins.iter().any(|l| l.contains("force-push main")));
+
+        assert!(should_compact_by_usage(180_000, 200_000, 0.80));
+        assert!(!should_compact_by_usage(100_000, 200_000, 0.80));
+        assert_eq!(estimate_model_context_tokens("claude-sonnet-4"), 200_000);
+        assert_eq!(estimate_model_context_tokens("qwen3-9b-local"), 32_768);
+    }
+}
+
+/// Extract pinned/critical constraint lines (Hermes `context_pin.py`) so they survive compaction.
+pub fn extract_pinned_constraints(messages: &[StoredMessage], max_items: usize) -> Vec<String> {
+    let markers = ["[pin]", "must ", "never ", "do not ", "tuyệt đối", "không được", "không bao giờ", "critical:"];
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for m in messages {
+        if m.role != "user" && m.role != "assistant" {
+            continue;
+        }
+        for line in m.content.lines() {
+            let trimmed = line.trim();
+            if trimmed.len() < 8 || trimmed.len() > 260 {
+                continue;
+            }
+            let low = trimmed.to_lowercase();
+            if markers.iter().any(|mk| low.contains(mk)) {
+                let norm = truncate_chars(trimmed, 180);
+                if seen.insert(norm.clone()) {
+                    out.push(norm);
+                    if out.len() >= max_items {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Estimate nominal context window tokens for usage-anchored compaction (DSH `token-meter`).
+pub fn estimate_model_context_tokens(model_name: &str) -> u64 {
+    let low = model_name.to_lowercase();
+    if providers::is_compact_or_weak_model(&low) {
+        32_768
+    } else if low.contains("gemini") {
+        1_000_000
+    } else if low.contains("claude") {
+        200_000
+    } else if low.contains("gpt-4.1") || low.contains("gpt-5") {
+        400_000
+    } else if low.contains("deepseek") || low.contains("o3") || low.contains("o4") || low.contains("gpt-4o") {
+        128_000
+    } else {
+        128_000
+    }
+}
+
+/// Returns true when the last real provider `input_tokens` crosses `ratio` of the context window.
+pub fn should_compact_by_usage(last_input_tokens: u64, context_window_tokens: u64, ratio: f64) -> bool {
+    if last_input_tokens == 0 || context_window_tokens == 0 {
+        return false;
+    }
+    (last_input_tokens as f64) >= (context_window_tokens as f64) * ratio.clamp(0.4, 0.95)
 }

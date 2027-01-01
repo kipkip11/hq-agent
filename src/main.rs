@@ -15,6 +15,7 @@ mod desktop;
 mod docs;
 mod edit_engine;
 mod fleet_tool;
+mod lsp;
 mod mcp;
 mod media;
 mod memory_engine;
@@ -32,6 +33,7 @@ mod review_engine;
 mod scheduler;
 mod security;
 mod skills;
+mod spill;
 mod storage;
 mod subagent;
 mod swarm;
@@ -39,6 +41,7 @@ mod token_opt;
 mod tools;
 mod ui_audit;
 mod verifier;
+mod workflow;
 mod worktree;
 
 use crate::acp::AcpServer;
@@ -96,6 +99,8 @@ async fn main() {
                 "skills_count": skills_count,
                 "plugins_count": plugins_count,
                 "builtin_tools_count": tools::builtin_tool_defs().len(),
+                "lsp_servers": lsp::available_lsp_servers(),
+                "codebase_memory_mcp": lsp::detect_codebase_memory_mcp(),
             })
         );
         return;
@@ -438,11 +443,13 @@ mod tests {
             .expect("repomap");
         assert!(rm.contains("RepoMap"));
 
-        // 4. Builtin tool count is 38 (12 Core Always-On incl. ask_user + 26 On-Demand across Toolsets)
+        // 4. Builtin tool count is 40 (incl. ask_user, delegate_swarm, run_workflow, handoff_manager, fleet_control)
         let defs = tools::builtin_tool_defs();
-        assert_eq!(defs.len(), 38);
+        assert_eq!(defs.len(), 40);
         assert!(defs.iter().any(|t| t.name == "ask_user"));
         assert!(defs.iter().any(|t| t.name == "delegate_swarm"));
+        assert!(defs.iter().any(|t| t.name == "run_workflow"));
+        assert!(defs.iter().any(|t| t.name == "handoff_manager"));
         assert!(defs.iter().any(|t| t.name == "fleet_control"));
         assert!(skills::find_skill("hq-aios-pro").is_some());
         for s in [

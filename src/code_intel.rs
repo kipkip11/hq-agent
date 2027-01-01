@@ -406,6 +406,18 @@ pub async fn exec_code_intel(args: &Value, cwd: &str) -> Result<String, String> 
         .unwrap_or("outline")
         .trim()
         .to_lowercase();
+    if let Some(op) = crate::lsp::LspOp::from_action(&action) {
+        let raw_path = args
+            .get("path")
+            .or_else(|| args.get("file_path"))
+            .and_then(|v| v.as_str())
+            .ok_or("Missing 'path' for LSP query")?;
+        let file_path = resolve_path(cwd, raw_path);
+        let line = args.get("line").and_then(|v| v.as_u64()).unwrap_or(1).max(1);
+        let col = args.get("col").or_else(|| args.get("character")).and_then(|v| v.as_u64()).unwrap_or(1).max(1);
+        let ws = PathBuf::from(cwd);
+        return crate::lsp::exec_lsp_query(op, &file_path, &ws, line, col).await;
+    }
     match action.as_str() {
         "outline" => exec_outline(args, cwd),
         "find_def" => exec_symbol_search(args, cwd, true),
@@ -413,7 +425,7 @@ pub async fn exec_code_intel(args: &Value, cwd: &str) -> Result<String, String> 
         "verify" => exec_verify(args, cwd).await,
         "git_diff_summary" => exec_git_diff_summary(args, cwd).await,
         _ => Err(format!(
-            "Unsupported code_intel action '{action}'. Use: outline, find_def, find_refs, verify, git_diff_summary."
+            "Unsupported code_intel action '{action}'. Use: outline, find_def, find_refs, verify, git_diff_summary, lsp_def, lsp_refs, lsp_impl, lsp_hover, lsp_diagnostics."
         )),
     }
 }
