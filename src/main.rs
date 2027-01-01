@@ -481,7 +481,7 @@ mod tests {
         let all = tools::builtin_tool_defs();
         let empty_groups = token_opt::detect_intent_groups("Sửa hàm parse_url trong main.rs");
         let core_only = token_opt::filter_tools_for_groups(&all, &empty_groups);
-        assert!(core_only.len() <= 12, "Expected <=12 core tools, got {}", core_only.len());
+        assert!(core_only.len() <= 14, "Expected <=14 core tools, got {}", core_only.len());
         assert!(core_only.len() * 2 < all.len(), "Dynamic toolset must save >50% tools");
 
         let report_groups = token_opt::detect_intent_groups("Phân tích dự án và xuất báo cáo PDF");
@@ -900,8 +900,8 @@ mod tests {
         active.insert("skills_plugins".to_string());
         let filtered = token_opt::filter_tools_for_groups(&all_tools, &active);
         assert!(
-            filtered.len() <= 22,
-            "expected <= 22 tools after schema cap, got {}",
+            filtered.len() <= 24,
+            "expected <= 24 tools after schema cap, got {}",
             filtered.len()
         );
         assert!(filtered.iter().any(|t| t.name == "mcp__hq_studio_vault__tool_0"));

@@ -11,6 +11,8 @@ pub const CORE_TOOL_NAMES: &[&str] = &[
     "search_files",
     "list_dir",
     "run_command",
+    "desktop_control",
+    "process_manage",
     "code_intel",
     "tool_search",
     "memory_read",
@@ -187,6 +189,7 @@ pub fn filter_tools_for_groups(
     let include_aios_mcp = include_all
         || active_groups.contains("automation")
         || active_groups.contains("skills_plugins");
+    let include_desktop_mcp = include_all || active_groups.contains("desktop");
     let include_other_mcp =
         include_all || other_mcp_count <= 12 || active_groups.contains("skills_plugins");
     let include_plugins = if include_all {
@@ -206,6 +209,9 @@ pub fn filter_tools_for_groups(
             }
             if t.name.starts_with("mcp__hq_studio_aios__") {
                 return include_aios_mcp;
+            }
+            if t.name.starts_with("mcp__cua_driver__") || t.name.starts_with("mcp__freefall__") {
+                return include_desktop_mcp || include_other_mcp;
             }
             if t.name.starts_with("mcp__") {
                 return include_other_mcp;
@@ -509,5 +515,35 @@ mod tests {
         assert!(!detect_intent_groups("Fix the SQLite connection leak in storage.rs").contains("design"));
         assert!(detect_intent_groups("Sửa dự án tonghoptintuc bị lỗi giao diện không thấy gì").contains("browser"));
         assert!(detect_intent_groups("Kiểm tra trang web localhost:8090 bị trang trắng").contains("browser"));
+    }
+
+    #[test]
+    fn core_tools_include_desktop_control() {
+        assert!(CORE_TOOL_NAMES.contains(&"desktop_control"));
+        assert!(CORE_TOOL_NAMES.contains(&"process_manage"));
+    }
+
+    #[test]
+    fn desktop_group_exposes_cua_and_freefall_mcp_even_above_cap() {
+        let mut all_tools = Vec::new();
+        for i in 0..20 {
+            all_tools.push(LlmToolDef {
+                name: format!("mcp__cua_driver__tool_{i}"),
+                description: "cua".to_string(),
+                parameters: serde_json::json!({}),
+            });
+        }
+        all_tools.push(LlmToolDef {
+            name: "mcp__freefall__freefall_act".to_string(),
+            description: "ff".to_string(),
+            parameters: serde_json::json!({}),
+        });
+        let empty = HashSet::new();
+        assert!(filter_tools_for_groups(&all_tools, &empty).is_empty());
+        let mut desk = HashSet::new();
+        desk.insert("desktop".to_string());
+        let exposed = filter_tools_for_groups(&all_tools, &desk);
+        assert!(exposed.iter().any(|t| t.name == "mcp__cua_driver__tool_0"));
+        assert!(exposed.iter().any(|t| t.name == "mcp__freefall__freefall_act"));
     }
 }
