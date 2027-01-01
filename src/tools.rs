@@ -1415,7 +1415,16 @@ pub fn extract_powershell_script(command: &str) -> Option<String> {
         .ok()?;
         let caps = re.captures(trimmed)?;
         let body = caps[1].trim();
-        if is_single_quoted_wrapper(body, '"') {
+        let is_outer_quoted_redirect = Regex::new(
+            r#"^"[^"]*"\s*(?:>>?|2>&1|\|\||&&)\s*"[^"]*"$"#,
+        )
+        .map(|re_r| re_r.is_match(body))
+        .unwrap_or(false);
+        if body.len() >= 2
+            && body.starts_with('"')
+            && body.ends_with('"')
+            && !is_outer_quoted_redirect
+        {
             let inner = &body[1..body.len() - 1];
             return Some(inner.replace("\\\"", "\""));
         }
@@ -2354,9 +2363,18 @@ mod image_extract_tests {
         let bare = "Get-ChildItem 'G:\\hethongquanlymang' -Recurse | Select-Object -First 10";
         assert_eq!(extract_powershell_script(bare).as_deref(), Some(bare));
 
+        // Exact pattern from serverdata #491: unescaped inner double quotes inside -Command "..."
+        let unescaped = r#"powershell -NoProfile -Command "([IO.File]::ReadAllText('C:\Users\Admin\Desktop\ext_types_final.txt')) -replace "`r`n", "|" > C:\Users\Admin\Desktop\ext_types_out.txt""#;
+        assert_eq!(
+            extract_powershell_script(unescaped).as_deref(),
+            Some(r#"([IO.File]::ReadAllText('C:\Users\Admin\Desktop\ext_types_final.txt')) -replace "`r`n", "|" > C:\Users\Admin\Desktop\ext_types_out.txt"#)
+        );
+
         // Outer cmd redirection must fall through to cmd.exe /d /s /c raw_arg
         let redir = r#"powershell -NoProfile -Command "Get-Item 'a'" > C:\out.txt"#;
         assert!(extract_powershell_script(redir).is_none());
+        let redir_quoted = r#"powershell -NoProfile -Command "Get-Item 'a'" > "C:\out.txt""#;
+        assert!(extract_powershell_script(redir_quoted).is_none());
 
         assert!(extract_powershell_script("dir /b").is_none());
 
