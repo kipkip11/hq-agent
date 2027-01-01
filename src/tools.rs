@@ -1129,6 +1129,12 @@ fn exec_read_file(args: &Value, cwd: &str) -> Result<String, String> {
     let raw_path = arg_str(args, &["path", "file_path", "file"])
         .ok_or("Missing 'path'")?;
     let path = resolve_path(cwd, raw_path);
+    if path.is_dir() {
+        return Err(format!(
+            "'{}' is a directory, not a file. Use list_dir or search_files instead of read_file.",
+            path.display()
+        ));
+    }
     let content = fs::read_to_string(&path)
         .map_err(|e| format!("Cannot read '{}': {e}", path.display()))?;
     let lines: Vec<&str> = content.lines().collect();
@@ -1209,6 +1215,12 @@ fn exec_edit_file(args: &Value, cwd: &str) -> Result<String, String> {
         .filter(|s| !s.is_empty());
 
     let path = resolve_path(cwd, raw_path);
+    if path.is_dir() {
+        return Err(format!(
+            "'{}' is a directory, not a file. Provide a file path to edit_file.",
+            path.display()
+        ));
+    }
     let original = fs::read_to_string(&path)
         .map_err(|e| format!("Cannot read '{}': {e}", path.display()))?;
 
@@ -1352,6 +1364,86 @@ fn exec_search_files(args: &Value, cwd: &str) -> Result<String, String> {
     Ok(hits.join("\n"))
 }
 
+/// Encodes a PowerShell script as UTF-16LE Base64 for `powershell.exe -EncodedCommand`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn encode_powershell_command(script: &str) -> String {
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for u in script.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// Returns `true` when `s` starts with `quote` and its matching closing quote is the final char
+/// (ignoring backslash-escaped `\"` inside double quotes).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_single_quoted_wrapper(s: &str, quote: char) -> bool {
+    let mut chars = s.char_indices();
+    if chars.next().map(|(_, c)| c) != Some(quote) {
+        return false;
+    }
+    let mut prev_backslash = false;
+    for (idx, c) in chars {
+        if c == quote && !(quote == '"' && prev_backslash) {
+            return idx + c.len_utf8() == s.len();
+        }
+        prev_backslash = c == '\\' && !prev_backslash;
+    }
+    false
+}
+
+/// Detects whether a Windows `run_command` should run directly via `powershell.exe -EncodedCommand`
+/// (preventing `cmd.exe` + MSVC `\"` quote-escaping failures and supporting bare PowerShell cmdlets).
+/// Commands with outer shell redirection/pipes outside PowerShell quotes return `None` so
+/// `cmd.exe /d /s /c "..."` handles them verbatim via `raw_arg`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn extract_powershell_script(command: &str) -> Option<String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let low = trimmed.to_lowercase();
+
+    if low.starts_with("powershell ")
+        || low.starts_with("powershell.exe ")
+        || low.starts_with("pwsh ")
+        || low.starts_with("pwsh.exe ")
+    {
+        let re = Regex::new(
+            r"(?is)^(?:powershell|pwsh)(?:\.exe)?\s+(?:-(?:noprofile|noninteractive|nologo|sta|mta)\s+|-(?:executionpolicy|windowstyle)\s+\S+\s+)*-(?:command|c)\s+(.+)$",
+        )
+        .ok()?;
+        let caps = re.captures(trimmed)?;
+        let body = caps[1].trim();
+        if is_single_quoted_wrapper(body, '"') {
+            let inner = &body[1..body.len() - 1];
+            return Some(inner.replace("\\\"", "\""));
+        }
+        if is_single_quoted_wrapper(body, '\'') {
+            return Some(body[1..body.len() - 1].to_string());
+        }
+        // Only bypass cmd.exe if there is no unquoted cmd redirection/chaining
+        if !body.contains('"') && !body.contains('>') && !body.contains("&&") && !body.contains("||") {
+            return Some(body.to_string());
+        }
+        return None;
+    }
+
+    const PS_PREFIXES: &[&str] = &[
+        "get-", "set-", "new-", "remove-", "test-", "select-", "where-", "foreach-",
+        "out-", "write-", "start-", "stop-", "restart-", "invoke-", "add-type",
+        "convertto-", "convertfrom-", "import-", "export-", "format-", "measure-",
+        "sort-object", "group-object", "compare-object", "resolve-path", "join-path",
+        "split-path", "[io.", "[system.", "[math]", "[text.", "[environment]",
+        "([io.", "([system.", "([math]", "([text.", "([environment]",
+        "$env:", "$ps", "$_", "gci ", "gc ",
+    ];
+    if PS_PREFIXES.iter().any(|p| low.starts_with(p)) {
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
 async fn exec_run_command(args: &Value, cwd: &str) -> Result<String, String> {
     let command = arg_str(args, &["command", "cmd"])
         .ok_or("Missing 'command'")?;
@@ -1397,10 +1489,19 @@ async fn exec_run_command(args: &Value, cwd: &str) -> Result<String, String> {
             #[cfg(windows)]
             {
                 const CREATE_NO_WINDOW: u32 = 0x08000000;
-                let mut c = Command::new("cmd.exe");
-                c.args(["/d", "/c", command]);
-                c.creation_flags(CREATE_NO_WINDOW);
-                c
+                if let Some(ps_script) = extract_powershell_script(command) {
+                    let encoded = encode_powershell_command(&ps_script);
+                    let mut c = Command::new("powershell.exe");
+                    c.args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded]);
+                    c.creation_flags(CREATE_NO_WINDOW);
+                    c
+                } else {
+                    let mut c = Command::new("cmd.exe");
+                    // Pass via raw_arg so Rust does NOT apply MSVC `\"` escaping, which breaks cmd.exe.
+                    c.raw_arg(format!("/d /s /c \"{command}\""));
+                    c.creation_flags(CREATE_NO_WINDOW);
+                    c
+                }
             }
             #[cfg(not(windows))]
             {
@@ -2239,5 +2340,46 @@ mod image_extract_tests {
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].mime_type, "image/jpeg");
         assert_eq!(found[1].mime_type, "image/png");
+    }
+
+    #[test]
+    fn windows_powershell_extraction_and_encoding_handles_nested_quotes() {
+        let cmd = r#"powershell -NoProfile -Command "([IO.File]::ReadAllText('C:\Users\Admin\Desktop\ext_types_final.txt')) -replace \"`r`n\", \"\"" "#;
+        let ps = extract_powershell_script(cmd).expect("should extract powershell script");
+        assert_eq!(
+            ps,
+            r#"([IO.File]::ReadAllText('C:\Users\Admin\Desktop\ext_types_final.txt')) -replace "`r`n", """#
+        );
+
+        let bare = "Get-ChildItem 'G:\\hethongquanlymang' -Recurse | Select-Object -First 10";
+        assert_eq!(extract_powershell_script(bare).as_deref(), Some(bare));
+
+        // Outer cmd redirection must fall through to cmd.exe /d /s /c raw_arg
+        let redir = r#"powershell -NoProfile -Command "Get-Item 'a'" > C:\out.txt"#;
+        assert!(extract_powershell_script(redir).is_none());
+
+        assert!(extract_powershell_script("dir /b").is_none());
+
+        let enc = encode_powershell_command("Write-Output 'ok'");
+        let decoded = base64::engine::general_purpose::STANDARD.decode(&enc).unwrap();
+        let u16s: Vec<u16> = decoded
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(String::from_utf16(&u16s).unwrap(), "Write-Output 'ok'");
+    }
+
+    #[tokio::test]
+    async fn read_file_and_code_intel_report_directory_clearly() {
+        let dir = std::env::temp_dir();
+        let err = exec_read_file(&json!({"path": dir.display().to_string()}), ".").unwrap_err();
+        assert!(err.contains("is a directory"), "unexpected err: {err}");
+        let err2 = code_intel::exec_code_intel(
+            &json!({"action": "outline", "path": dir.display().to_string()}),
+            ".",
+        )
+        .await
+        .unwrap_err();
+        assert!(err2.contains("is a directory"), "unexpected err: {err2}");
     }
 }

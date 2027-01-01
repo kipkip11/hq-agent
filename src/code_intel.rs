@@ -184,6 +184,12 @@ fn exec_outline(args: &Value, cwd: &str) -> Result<String, String> {
         .and_then(|v| v.as_str())
         .ok_or("Missing 'path' for code_intel(outline).")?;
     let path = resolve_path(cwd, raw_path);
+    if path.is_dir() {
+        return Err(format!(
+            "'{}' is a directory, not a file. Use list_dir or search_files instead of code_intel(outline).",
+            path.display()
+        ));
+    }
     let content = fs::read_to_string(&path)
         .map_err(|e| format!("Cannot read '{}': {e}", path.display()))?;
     let sym_re = Regex::new(
