@@ -765,6 +765,13 @@ impl AcpServer {
             dynamic_system.push_str(&refreshed_rec.summary);
         }
 
+        dynamic_system.push_str(
+            "\n[Live Reporting — Trực quan & Minh bạch]\n\
+            - Trước khi gọi tool trong tác vụ nhiều bước, hãy viết 1 dòng ngắn nêu rõ bạn sắp làm gì và vì sao.\n\
+            - Nếu gặp lỗi hoặc bị lặp, nói rõ nguyên nhân thật (exit code / stderr / file bị thiếu) và cách bạn đổi hướng.\n\
+            - Khi hoàn tất hoặc bị chặn, luôn kết thúc bằng tóm tắt ngắn gọn: **Trạng thái** · **Đã làm** · **Kiểm chứng** · **Lỗi/Việc còn lại**.\n",
+        );
+
         let stored = self.storage.get_messages(session_id, 120)?;
         let mut messages: Vec<LlmMessage> = Vec::with_capacity(stored.len() + 3);
         // Keep static system prompt separate first so Anthropic/OpenAI/DeepSeek prefix caches hit 75-90%!
@@ -844,6 +851,9 @@ impl AcpServer {
         let mut recovered_from_error_in_turn = false;
         let mut loop_detector = autonomy::LoopDetector::new(&cfg.autonomy);
         let mut last_failed_tool: Option<(String, String)> = None;
+        let mut last_any_error: Option<(String, String)> = None;
+        let mut consecutive_file_shell_calls: usize = 0;
+        let mut wrap_up_nudged = false;
         let mut active_provider = provider.clone();
         let mut active_model = model_name.clone();
 
@@ -863,6 +873,47 @@ impl AcpServer {
                     );
                 }
                 return Ok(("cancelled".to_string(), total_usage));
+            }
+
+            // Live Step Progress (Hermes-class UI telemetry)
+            if _step > 0 {
+                let last_act = turn_actions.last().map(String::as_str).unwrap_or("đang xử lý");
+                self.send_session_update(
+                    session_id,
+                    json!({
+                        "sessionUpdate": "autonomy_decision",
+                        "kind": "step_progress",
+                        "step": _step + 1,
+                        "maxSteps": max_turns,
+                        "summary": format!("Bước {}/{max_turns} · Gần nhất: {}", _step + 1, tools::truncate_chars(last_act, 100)),
+                    }),
+                );
+            }
+
+            // Wrap-up budget warning: nudge once with 5 turns left so agent summarizes cleanly
+            if !wrap_up_nudged && max_turns >= 10 && _step + 5 == max_turns && !turn_actions.is_empty() {
+                wrap_up_nudged = true;
+                self.send_session_update(
+                    session_id,
+                    json!({
+                        "sessionUpdate": "autonomy_decision",
+                        "kind": "budget_warning",
+                        "step": _step + 1,
+                        "maxSteps": max_turns,
+                        "summary": format!("Còn 5/{max_turns} lượt thực thi — đang chuẩn bị chốt báo cáo kết quả."),
+                    }),
+                );
+                messages.push(LlmMessage {
+                    role: "user".to_string(),
+                    content: format!(
+                        "[Budget Guard — Còn 5 lượt cuối ({}/{max_turns})] KHÔNG đọc thêm lan man nữa. Hãy hoàn tất kiểm chứng cần thiết và xuất báo cáo rõ ràng: Trạng thái · Đã làm · Đã kiểm chứng · Lỗi/Việc còn lại.",
+                        _step + 1
+                    ),
+                    images: Vec::new(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    tool_name: None,
+                });
             }
 
             let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<LlmStreamEvent>();
@@ -1317,6 +1368,37 @@ impl AcpServer {
                     }
                 }
 
+                // Zero-silence completion guarantee: if the model still returned empty text after
+                // recovery retries, emit a structured Hermes-style receipt so the user is never left hanging.
+                if turn.text.trim().is_empty() && last_assistant_reply.trim().is_empty() {
+                    let receipt = autonomy::format_completion_receipt(
+                        if last_any_error.is_some() { "CÓ LỖI / CHƯA HOÀN TẤT" } else { "ĐÃ DỪNG" },
+                        "Model không trả về văn bản tổng kết cuối cùng.",
+                        turn_actions.len(),
+                        &turn_files,
+                        last_any_error.as_ref(),
+                        "",
+                        "Thử gửi 'tiếp tục' hoặc đổi model nếu model hiện tại trả phản hồi rỗng.",
+                    );
+                    last_assistant_reply = receipt.clone();
+                    self.send_session_update(
+                        session_id,
+                        json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": receipt }
+                        }),
+                    );
+                    let _ = self.storage.append_message(
+                        session_id,
+                        "assistant",
+                        &receipt,
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                }
+
                 memory_engine::record_turn_episode(
                     &self.storage,
                     session_id,
@@ -1404,6 +1486,37 @@ impl AcpServer {
                         Some("ask_user"),
                     );
                 }
+                // Zero-silence completion guarantee: if the model still returned empty text after
+                // recovery retries, emit a structured Hermes-style receipt so the user is never left hanging.
+                if turn.text.trim().is_empty() && last_assistant_reply.trim().is_empty() {
+                    let receipt = autonomy::format_completion_receipt(
+                        if last_any_error.is_some() { "CÓ LỖI / CHƯA HOÀN TẤT" } else { "ĐÃ DỪNG" },
+                        "Model không trả về văn bản tổng kết cuối cùng.",
+                        turn_actions.len(),
+                        &turn_files,
+                        last_any_error.as_ref(),
+                        "",
+                        "Thử gửi 'tiếp tục' hoặc đổi model nếu model hiện tại trả phản hồi rỗng.",
+                    );
+                    last_assistant_reply = receipt.clone();
+                    self.send_session_update(
+                        session_id,
+                        json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": receipt }
+                        }),
+                    );
+                    let _ = self.storage.append_message(
+                        session_id,
+                        "assistant",
+                        &receipt,
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                }
+
                 memory_engine::record_turn_episode(
                     &self.storage,
                     session_id,
@@ -1472,7 +1585,9 @@ impl AcpServer {
                         .await
                     }
                 });
+                let parallel_started = std::time::Instant::now();
                 let results = join_all(futs).await;
+                let parallel_ms = parallel_started.elapsed().as_millis() as u64;
 
                 for (tc, res) in turn.tool_calls.iter().zip(results.into_iter()) {
                     let title = tools::tool_display_title(&tc.name, &tc.arguments);
@@ -1488,6 +1603,12 @@ impl AcpServer {
                     };
                     let p_failed = status_str != "completed"
                         || autonomy::is_tool_output_failure(&tc.name, &tool_output);
+                    if p_failed {
+                        last_any_error = Some((
+                            tc.name.clone(),
+                            autonomy::extract_error_headline(&tool_output, 240),
+                        ));
+                    }
                     let _ = loop_detector.record(&tc.name, &tc.arguments, p_failed);
                     if !p_failed && tc.name == "task_planner" {
                         if let Some(pid) = extract_plan_id_from_output(&tool_output) {
@@ -1503,17 +1624,26 @@ impl AcpServer {
                         &tc.name,
                         &tc.arguments,
                     ));
-                    self.send_session_update(
-                        session_id,
-                        json!({
-                            "sessionUpdate": "tool_call_update",
-                            "toolCallId": tc.id,
-                            "title": title,
-                            "status": status_str,
-                            "kind": kind,
-                            "rawInput": tc.arguments,
-                        }),
-                    );
+                    let out_preview = tools::truncate_chars(&security::redact_secrets(&tool_output), 360);
+                    let mut upd = json!({
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": tc.id,
+                        "title": title,
+                        "status": if p_failed { "failed" } else { status_str },
+                        "kind": kind,
+                        "rawInput": tc.arguments,
+                        "outputPreview": out_preview,
+                        "durationMs": parallel_ms,
+                    });
+                    if p_failed {
+                        upd["error"] = json!(autonomy::extract_error_headline(&tool_output, 220));
+                    }
+                    if tc.name == "run_command" {
+                        if let Some(code) = autonomy::parse_shell_exit_code(&tool_output) {
+                            upd["exitCode"] = json!(code);
+                        }
+                    }
+                    self.send_session_update(session_id, upd);
                     self.storage.append_message(
                         session_id,
                         "tool",
@@ -1632,6 +1762,7 @@ impl AcpServer {
                         }
                     };
 
+                    let tool_started = std::time::Instant::now();
                     let (status_str, mut tool_output) = if let Some(reason) = blocked_reason {
                         (
                             "failed",
@@ -1742,7 +1873,15 @@ impl AcpServer {
                         }
                         match loop_detector.record(&tc.name, &tc.arguments, false) {
                             LoopSignal::None => {}
-                            LoopSignal::ReflexionWarning(_cnt, msg) => {
+                            LoopSignal::ReflexionWarning(cnt, msg) => {
+                                self.send_session_update(
+                                    session_id,
+                                    json!({
+                                        "sessionUpdate": "autonomy_decision",
+                                        "kind": "no_progress_warning",
+                                        "summary": format!("Cảnh báo lặp vô ích ({cnt}/5) với `{}` — đang đổi chiến lược.", tc.name),
+                                    }),
+                                );
                                 tool_output.push_str("\n\n");
                                 tool_output.push_str(&msg);
                             }
@@ -1853,10 +1992,20 @@ impl AcpServer {
                             );
                         }
                     } else {
-                        last_failed_tool = Some((tc.name.clone(), tools::truncate_chars(&tool_output, 180)));
+                        let err_head = autonomy::extract_error_headline(&tool_output, 240);
+                        last_failed_tool = Some((tc.name.clone(), err_head.clone()));
+                        last_any_error = Some((tc.name.clone(), err_head.clone()));
                         match loop_detector.record(&tc.name, &tc.arguments, true) {
                             LoopSignal::None => {}
-                            LoopSignal::ReflexionWarning(_cnt, msg) => {
+                            LoopSignal::ReflexionWarning(cnt, msg) => {
+                                self.send_session_update(
+                                    session_id,
+                                    json!({
+                                        "sessionUpdate": "autonomy_decision",
+                                        "kind": "reflexion_retry",
+                                        "summary": format!("Thử lại lỗi lần {cnt} (`{}`): {}", tc.name, tools::truncate_chars(&err_head, 120)),
+                                    }),
+                                );
                                 tool_output.push_str("\n\n");
                                 tool_output.push_str(&msg);
                             }
@@ -1975,20 +2124,48 @@ impl AcpServer {
                         }
                     }
 
+                    // Tool Preference Guard: nudge away from repetitive read-only shell commands
+                    if autonomy::is_read_only_file_shell_call(&tc.name, &tc.arguments) {
+                        consecutive_file_shell_calls += 1;
+                        if consecutive_file_shell_calls == 4 {
+                            self.send_session_update(
+                                session_id,
+                                json!({
+                                    "sessionUpdate": "autonomy_decision",
+                                    "kind": "tool_preference_hint",
+                                    "summary": "Chuyển hướng từ run_command sang read_file/list_dir/search_files để đọc file nhanh & chính xác hơn.",
+                                }),
+                            );
+                            tool_output.push_str("\n\n[Tool Preference Guard] Bạn đã gọi `run_command` 4 lần liên tiếp chỉ để đọc/tìm file. Hãy dùng trực tiếp `read_file`, `list_dir`, `search_files` (nhanh, chuẩn Unicode, không lỗi dấu ngoặc kép trên Windows).");
+                        }
+                    } else if matches!(tc.name.as_str(), "read_file" | "list_dir" | "search_files" | "edit_file" | "multi_edit" | "write_file") {
+                        consecutive_file_shell_calls = 0;
+                    }
+
+                    let tool_ms = tool_started.elapsed().as_millis() as u64;
                     turn_actions.push(action_desc);
                     turn_files.extend(touched_now);
 
-                    self.send_session_update(
-                        session_id,
-                        json!({
-                            "sessionUpdate": "tool_call_update",
-                            "toolCallId": tc.id,
-                            "title": title,
-                            "status": if tool_failed { "failed" } else { status_str },
-                            "kind": kind,
-                            "rawInput": tc.arguments,
-                        }),
-                    );
+                    let out_preview = tools::truncate_chars(&security::redact_secrets(&tool_output), 360);
+                    let mut upd = json!({
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": tc.id,
+                        "title": title,
+                        "status": if tool_failed { "failed" } else { status_str },
+                        "kind": kind,
+                        "rawInput": tc.arguments,
+                        "outputPreview": out_preview,
+                        "durationMs": tool_ms,
+                    });
+                    if tool_failed {
+                        upd["error"] = json!(autonomy::extract_error_headline(&tool_output, 220));
+                    }
+                    if tc.name == "run_command" {
+                        if let Some(code) = autonomy::parse_shell_exit_code(&tool_output) {
+                            upd["exitCode"] = json!(code);
+                        }
+                    }
+                    self.send_session_update(session_id, upd);
 
                     self.storage.append_message(
                         session_id,
@@ -2010,11 +2187,14 @@ impl AcpServer {
                     });
 
                     if should_trip_breaker {
-                        let summary_msg = format!(
-                            "Circuit Breaker đã ngắt an toàn sau nhiều lần thử `{}` thất bại lặp lại.\n- Hành động đã chạy: {} bước\n- File đã chạm: {}\n- Bạn có thể kiểm tra `checkpoint_manager(action='list')` để khôi phục nếu cần hoặc điều chỉnh hướng dẫn cụ thể.",
-                            tc.name,
+                        let summary_msg = autonomy::format_completion_receipt(
+                            "CIRCUIT BREAKER — ĐÃ NGẮT MẠCH",
+                            &format!("Dừng an toàn sau nhiều lần thử `{title}` thất bại/lặp lại."),
                             turn_actions.len(),
-                            if turn_files.is_empty() { "không có".to_string() } else { turn_files.join(", ") }
+                            &turn_files,
+                            last_any_error.as_ref().or(last_failed_tool.as_ref()),
+                            &last_assistant_reply,
+                            "Kiểm tra lỗi thật ở trên (hoặc `checkpoint_manager(action='list')` để khôi phục nếu có chỉnh sửa) rồi giao hướng dẫn cụ thể hơn.",
                         );
                         self.send_session_update(
                             session_id,
@@ -2069,26 +2249,14 @@ impl AcpServer {
             }
         }
 
-        let summary_files = if turn_files.is_empty() {
-            "chưa có".to_string()
-        } else {
-            let mut uniq: Vec<String> = Vec::new();
-            for f in &turn_files {
-                if !uniq.contains(f) {
-                    uniq.push(f.clone());
-                }
-            }
-            uniq.into_iter().take(12).collect::<Vec<_>>().join(", ")
-        };
-        let last_snippet = tools::truncate_chars(last_assistant_reply.trim(), 320);
-        let max_turns_summary = format!(
-            "\n\n---\n**Tóm tắt tiến độ (đã dùng hết {max_turns}/{max_turns} lượt thực thi):**\n\
-            - Số hành động công cụ đã chạy: {}\n\
-            - File đã chạm: {summary_files}\n\
-            - Ghi chú gần nhất: {}\n\
-            - Bạn có thể tăng `max_turns` trong cấu hình HQ Agent hoặc gửi 'tiếp tục từ bước còn lại' nếu cần chạy thêm.",
+        let max_turns_summary = autonomy::format_completion_receipt(
+            &format!("HẾT {max_turns}/{max_turns} LƯỢT"),
+            "Đã dùng hết ngân sách lượt thực thi trước khi model chốt xong.",
             turn_actions.len(),
-            if last_snippet.is_empty() { "(không có văn bản trung gian)" } else { &last_snippet }
+            &turn_files,
+            last_any_error.as_ref(),
+            &last_assistant_reply,
+            "Gửi 'tiếp tục từ bước còn lại' hoặc tăng `max_turns` trong cấu hình HQ Agent.",
         );
         self.send_session_update(
             session_id,

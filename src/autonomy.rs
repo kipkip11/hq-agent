@@ -664,6 +664,127 @@ pub fn parse_shell_exit_code(output: &str) -> Option<i32> {
     rest.parse::<i32>().ok()
 }
 
+/// Extracts the single most informative error line (STDERR / Tool error / exit code)
+/// with secrets redacted, suitable for UI event previews & Circuit Breaker reports.
+pub fn extract_error_headline(output: &str, max_chars: usize) -> String {
+    let redacted = security::redact_secrets(output);
+    let mut in_stderr = false;
+    for line in redacted.lines() {
+        let t = line.trim();
+        if t.eq_ignore_ascii_case("--- STDERR ---") {
+            in_stderr = true;
+            continue;
+        }
+        if in_stderr && !t.is_empty() {
+            return t.chars().take(max_chars).collect();
+        }
+    }
+    for line in redacted.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("--- STDOUT ---") {
+            continue;
+        }
+        if t.starts_with("Tool error:")
+            || t.starts_with("Permission denied")
+            || t.to_lowercase().contains("error:")
+            || t.to_lowercase().contains("exception")
+            || t.to_lowercase().contains("not recognized")
+            || t.to_lowercase().contains("syntax is incorrect")
+        {
+            return t.chars().take(max_chars).collect();
+        }
+    }
+    redacted
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.eq_ignore_ascii_case("--- STDOUT ---"))
+        .unwrap_or("")
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+/// Returns `true` when `run_command` is being used purely for file listing/reading/searching
+/// (where `read_file`, `list_dir`, and `search_files` are faster, safer, and quote-error-free).
+pub fn is_read_only_file_shell_call(tool_name: &str, args: &Value) -> bool {
+    if tool_name != "run_command" {
+        return false;
+    }
+    let cmd = args
+        .get("command")
+        .or_else(|| args.get("cmd"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    if cmd.is_empty() {
+        return false;
+    }
+    const FILE_MARKERS: &[&str] = &[
+        "get-content",
+        "get-childitem",
+        "select-string",
+        "readalltext",
+        "cat ",
+        "head ",
+        "tail ",
+        "dir ",
+        "ls ",
+        "find ",
+        "grep ",
+        "rg ",
+        "type ",
+    ];
+    FILE_MARKERS.iter().any(|m| cmd.contains(m))
+        && !cmd.contains("set-content")
+        && !cmd.contains("out-file")
+        && !cmd.contains("writealltext")
+}
+
+/// Produces a crisp, Hermes-style structured completion/blocker receipt so HQ Agent
+/// NEVER finishes silently or leaves the user guessing what happened.
+pub fn format_completion_receipt(
+    status_label: &str,
+    reason: &str,
+    actions_count: usize,
+    files: &[String],
+    last_error: Option<&(String, String)>,
+    last_note: &str,
+    suggestion: &str,
+) -> String {
+    let mut uniq_files: Vec<String> = Vec::new();
+    for f in files {
+        if !uniq_files.contains(f) {
+            uniq_files.push(f.clone());
+        }
+    }
+    let files_str = if uniq_files.is_empty() {
+        "chưa có".to_string()
+    } else {
+        uniq_files.into_iter().take(12).collect::<Vec<_>>().join(", ")
+    };
+    let mut out = format!(
+        "\n\n---\n**[{status_label}]** {reason}\n\
+        - **Đã thực hiện:** {actions_count} thao tác công cụ\n\
+        - **File đã chạm:** {files_str}\n"
+    );
+    if let Some((etool, emsg)) = last_error {
+        let clean = extract_error_headline(emsg, 240);
+        if !clean.is_empty() {
+            out.push_str(&format!("- **Lỗi gần nhất (`{etool}`):** `{clean}`\n"));
+        }
+    }
+    let note = last_note.trim();
+    if !note.is_empty() {
+        let sn: String = note.chars().take(280).collect();
+        out.push_str(&format!("- **Ghi chú cuối:** {sn}\n"));
+    }
+    if !suggestion.trim().is_empty() {
+        out.push_str(&format!("- **Gợi ý bước tiếp:** {suggestion}\n"));
+    }
+    out
+}
+
 /// Determines whether a tool output actually represents a failure (even if Rust returned Ok(...)).
 pub fn is_tool_output_failure(tool_name: &str, output: &str) -> bool {
     if output.starts_with("Tool error:") || output.starts_with("Permission denied") {
@@ -1140,5 +1261,40 @@ mod tests {
             ld.record("run_command", &args, false),
             LoopSignal::CircuitOpen(_)
         ));
+    }
+
+    #[test]
+    fn error_headline_and_receipt_and_file_shell_guard() {
+        let raw = "Exit code: 255\n--- STDERR ---\nThe filename syntax is incorrect.\n";
+        assert_eq!(extract_error_headline(raw, 120), "The filename syntax is incorrect.");
+
+        let redacted = extract_error_headline("Tool error: Bearer sk-12345678901234567890123456", 120);
+        assert!(!redacted.contains("sk-12345678901234567890123456"));
+
+        assert!(is_read_only_file_shell_call(
+            "run_command",
+            &json!({"command": "Get-Content C:\\a.txt"})
+        ));
+        assert!(!is_read_only_file_shell_call(
+            "run_command",
+            &json!({"command": "cargo test"})
+        ));
+        assert!(!is_read_only_file_shell_call(
+            "read_file",
+            &json!({"path": "a.txt"})
+        ));
+
+        let r = format_completion_receipt(
+            "BỊ NGẮT MẠCH",
+            "Lỗi lặp lại",
+            4,
+            &["a.rs".to_string(), "a.rs".to_string()],
+            Some(&("run_command".to_string(), raw.to_string())),
+            "",
+            "Thử read_file.",
+        );
+        assert!(r.contains("[BỊ NGẮT MẠCH]"));
+        assert!(r.contains("The filename syntax is incorrect."));
+        assert!(r.contains("a.rs"));
     }
 }
